@@ -1,0 +1,6 @@
+{
+  "name": "J CAD Studio",
+  "description": "Universal Multi-Jewelry CAD Platform supporting 25 jewelry categories, real-time castability refinement, visual and voice design modes, and 9-format manufacturing exports.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

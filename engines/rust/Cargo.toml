@@ -1,0 +1,13 @@
+[package]
+name = "jcad_cadcore"
+version = "7.0.0"
+edition = "2021"
+description = "J CAD v7.0 Rust/WASM Exact B-Rep & Iterative Refinement Kernel"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
