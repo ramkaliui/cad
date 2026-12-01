@@ -1,13 +1,142 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# J CAD — Rust B-Rep & Iterative Refinement Kernel — Cargo Manifest
+# ═══════════════════════════════════════════════════════════════════════════════
+# Targets   : native (x86_64 / aarch64) · WebAssembly (wasm32-unknown-unknown)
+# Outputs   : C-ABI shared library (cdylib) + Rust library (rlib)
+# Purpose   : Exact analytic B-Rep volume, metrology, iterative refinement,
+#             prong/claw compliance, tessellation tolerance solver.
+# ═══════════════════════════════════════════════════════════════════════════════
+
 [package]
-name = "jcad_cadcore"
-version = "7.0.0"
-edition = "2021"
-description = "J CAD v7.0 Rust/WASM Exact B-Rep & Iterative Refinement Kernel"
+name          = "jcad_cadcore"
+version       = "8.3.0"
+edition       = "2021"
+rust-version  = "1.75"
+description   = "J CAD — exact B-Rep metrology & iterative refinement kernel for jewellery CAD (native + WASM)"
+authors       = ["J CAD Engineering <engineering@jcad.dev>"]
+license       = "MIT OR Apache-2.0"
+license-file  = "../LICENSE"
+repository    = "https://github.com/jcad/jcad-cadcore"
+homepage      = "https://jcad.dev"
+documentation = "https://docs.rs/jcad_cadcore"
+readme        = "../README.md"
+keywords      = ["jewelry", "cad", "brep", "metrology", "wasm"]
+categories    = ["science", "graphics", "wasm", "no-std"]
+exclude       = [".github/**", "tests/fixtures/**", "**/*.step", "**/*.stl", "**/*.3dm"]
+include       = ["src/**", "Cargo.toml", "../README.md", "../LICENSE"]
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Library targets
+# ═══════════════════════════════════════════════════════════════════════════════
+#   cdylib → C-ABI shared library (loaded from C11 kernel, Python, C#, Rhino)
+#   rlib   → Rust library (used by the J CAD gateway and WASM host)
+# ═══════════════════════════════════════════════════════════════════════════════
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+name          = "jcad_cadcore"
+path          = "src/lib.rs"
+crate-type    = ["cdylib", "rlib"]
+test          = true
+doctest       = true
+bench         = false
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Feature flags
+# ═══════════════════════════════════════════════════════════════════════════════
+
+[features]
+default       = ["std"]
+# Standard library path — used for native targets and for tests.
+std           = []
+# WASM bindings — enabled only when building for wasm32-unknown-unknown.
+wasm          = ["dep:wasm-bindgen", "dep:console_error_panic_hook"]
+# Optional JSON (de)serialisation for the refinement result.
+serde         = ["dep:serde", "dep:serde_json"]
+# Runtime validation of every FFI input (slightly slower, safer).
+strict-ffi    = []
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Dependencies — everything is optional so the core stays zero-dependency
+# ═══════════════════════════════════════════════════════════════════════════════
+
+[dependencies]
+wasm-bindgen            = { version = "0.2.95", optional = true }
+console_error_panic_hook = { version = "0.1.7", optional = true }
+serde                   = { version = "1.0.210", optional = true, default-features = false, features = ["derive"] }
+serde_json              = { version = "1.0.128", optional = true }
+
+[dev-dependencies]
+approx     = "0.5.1"
+criterion  = { version = "0.5.1", default-features = false, features = ["html_reports"] }
+proptest   = "1.5.0"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Profile tuning — production release, fast dev loop, honest benchmarks
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Release: maximum performance, smallest binary, no panic unwinding.
 [profile.release]
+opt-level       = 3
+lto             = "fat"
+codegen-units   = 1
+panic           = "abort"
+strip           = "symbols"
+debug           = false
+debug-assertions = false
+overflow-checks = false
+incremental     = false
+rpath           = false
+
+# Development: fast rebuild, useful assertions, debug symbols for gdb.
+[profile.dev]
+opt-level       = 1
+debug           = 2
+debug-assertions = true
+overflow-checks = true
+incremental     = true
+codegen-units   = 256
+
+# Test: same as dev but with more aggressive optimisation for property tests.
+[profile.test]
+opt-level       = 2
+debug           = 1
+debug-assertions = true
+overflow-checks = true
+incremental     = true
+
+# Benchmark: identical to release so measurements are honest.
+[profile.bench]
+opt-level       = 3
+lto             = "fat"
+codegen-units   = 1
+panic           = "abort"
+strip           = "symbols"
+debug           = true
+incremental     = false
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-target profile overrides
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# WebAssembly release — wasm-opt runs after this profile and shrinks further.
+[profile.release.package."*"]
 opt-level = 3
-lto = true
-codegen-units = 1
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Documentation build
+# ═══════════════════════════════════════════════════════════════════════════════
+
+[package.metadata.docs.rs]
+all-features  = true
+targets       = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
+rustdoc-args  = ["--cfg", "docsrs"]
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# WASM packaging hints (read by wasm-pack / wasm-bindgen-cli)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O4", "--enable-simd", "--enable-bulk-memory", "--strip-debug"]
+
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false
