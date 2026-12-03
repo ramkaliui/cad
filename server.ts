@@ -7,7 +7,8 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { generateText, Output } from 'ai';
+import { z } from 'zod';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,20 +20,72 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
+const AI_MODEL = 'google/gemini-4-hydrogen';
+
+const optionalText = z.string().nullish();
+const optionalNumber = z.number().nullish();
+const optionalInt = z.number().int().nullish();
+const optionalFlag = z.boolean().nullish();
+
+const PHOTO_ANALYSIS_SCHEMA = z.object({
+  jewelry_type: z.string(),
+  subtype: optionalText,
+  metal: z.string(),
+  finish: optionalText,
+  stone_present: z.boolean(),
+  gem_species: optionalText,
+  stone_cut: z.string(),
+  stone_carat: z.number(),
+  stone_count: optionalInt,
+  setting_type: z.string(),
+  prong_count: optionalInt,
+  band_profile: optionalText,
+  shoulder_style: optionalText,
+  chain_style: optionalText,
+  surface_detail: optionalText,
+  milgrain_beading: optionalFlag,
+  symmetry_fold: optionalInt,
+  tier_count: optionalInt,
+  filigree_density_pct: optionalNumber,
+  relief_depth_mm: optionalNumber,
+  crown_height_mm: optionalNumber,
+  table_width_mm: optionalNumber,
+  indian_ring_size: optionalText,
+  indian_bangle_size: optionalText,
+  band_width_mm: optionalNumber,
+  wall_thickness_mm: optionalNumber,
+  inner_diameter_mm: optionalNumber,
+  length_cm: optionalNumber,
+  drop_length_mm: optionalNumber,
+  confidence_overall: z.number(),
+  confidence_inner_diameter: optionalNumber,
+  confidence_band_width: optionalNumber,
+  confidence_stone_carat: optionalNumber,
+  detected_issues: z.array(z.string()).nullish(),
+  notes: optionalText,
+});
+
+const VOICE_INTENT_SCHEMA = z.object({
+  spokenConfirmation: z.string(),
+  updates: z.object({
+    jewelry_type: optionalText,
+    subtype: optionalText,
+    metal: optionalText,
+    stone_cut: optionalText,
+    setting_type: optionalText,
+    band_profile: optionalText,
+    indian_ring_size: optionalText,
+    indian_bangle_size: optionalText,
+    milgrain_beading: optionalFlag,
+    gallery_rail: optionalFlag,
+    stone_carat_delta: optionalNumber,
+    band_width_delta: optionalNumber,
+    wall_thickness_delta: optionalNumber,
+    prong_count: optionalInt,
+    opening_type: optionalText,
+    backing_type: optionalText,
+  }).nullish(),
+});
 
 const JEWELRY_TYPES = [
   'ring', 'necklace', 'choker', 'pendant', 'earring', 'bangle', 'bracelet',
@@ -74,10 +127,17 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      geminiConfigured: Boolean(getGeminiClient()),
+      aiModel: AI_MODEL,
       supportedTypes: JEWELRY_TYPES.length,
     });
   });
@@ -114,15 +174,6 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured in environment secrets.',
-          code: 'NO_API_KEY',
-        });
-        return;
-      }
-
       const resolvedKind = imageList.length >= 2 ? 'multi_view' : (inputKind || 'photo');
       const prompt = [
         'You are a master bench jeweler and CAD metrology engineer.',
@@ -142,79 +193,24 @@ async function startServer() {
         'Also identify Indian jewelry cues when visible: 22k_indian_916 high-karat yellow gold, Kundan/Polki, Jhumka, Chandbali, Vati Mangalsutra, Kada bangle, Indian ring size (IS 1..30) or Indian bangle Aana size (2-2..2-12), band_profile (court, comfort-fit, flat, D-shape, knife-edge), prong_count (3..8), and surface_detail (milgrain/filigree).',
       ].join(' ');
 
-      const parts = [
-        ...imageList.map((img) => ({
-          inlineData: {
-            mimeType: img.mimeType,
-            data: img.data,
-          },
-        })),
-        { text: prompt },
-      ];
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              jewelry_type: { type: Type.STRING },
-              subtype: { type: Type.STRING },
-              metal: { type: Type.STRING },
-              finish: { type: Type.STRING },
-              stone_present: { type: Type.BOOLEAN },
-              gem_species: { type: Type.STRING },
-              stone_cut: { type: Type.STRING },
-              stone_carat: { type: Type.NUMBER },
-              stone_count: { type: Type.INTEGER },
-              setting_type: { type: Type.STRING },
-              prong_count: { type: Type.INTEGER },
-              band_profile: { type: Type.STRING },
-              shoulder_style: { type: Type.STRING },
-              chain_style: { type: Type.STRING },
-              surface_detail: { type: Type.STRING },
-              milgrain_beading: { type: Type.BOOLEAN },
-              symmetry_fold: { type: Type.INTEGER },
-              tier_count: { type: Type.INTEGER },
-              filigree_density_pct: { type: Type.NUMBER },
-              relief_depth_mm: { type: Type.NUMBER },
-              crown_height_mm: { type: Type.NUMBER },
-              table_width_mm: { type: Type.NUMBER },
-              indian_ring_size: { type: Type.STRING },
-              indian_bangle_size: { type: Type.STRING },
-              band_width_mm: { type: Type.NUMBER },
-              wall_thickness_mm: { type: Type.NUMBER },
-              inner_diameter_mm: { type: Type.NUMBER },
-              length_cm: { type: Type.NUMBER },
-              drop_length_mm: { type: Type.NUMBER },
-              confidence_overall: { type: Type.NUMBER },
-              confidence_inner_diameter: { type: Type.NUMBER },
-              confidence_band_width: { type: Type.NUMBER },
-              confidence_stone_carat: { type: Type.NUMBER },
-              detected_issues: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              notes: { type: Type.STRING },
-            },
-            required: [
-              'jewelry_type',
-              'metal',
-              'stone_present',
-              'stone_cut',
-              'stone_carat',
-              'setting_type',
-              'confidence_overall',
+      const { output: parsed } = await generateText({
+        model: AI_MODEL,
+        output: Output.object({ schema: PHOTO_ANALYSIS_SCHEMA }),
+        messages: [
+          {
+            role: 'user',
+            content: [
+              ...imageList.map((img) => ({
+                type: 'image' as const,
+                image: Buffer.from(img.data, 'base64'),
+                mediaType: img.mimeType,
+              })),
+              { type: 'text' as const, text: prompt },
             ],
           },
-        },
+        ],
       });
 
-      const rawText = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawText);
       const viewCount = imageList.length;
       const accuracyTierMm = viewCount >= 2 ? 0.1 : 0.3;
       const defaultDimConf = viewCount >= 2 ? 0.9 : 0.68;
@@ -250,49 +246,13 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({ error: 'GEMINI_API_KEY not configured.', code: 'NO_API_KEY' });
-        return;
-      }
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Parse this spoken jewelry CAD command for a "${currentType || 'ring'}" into structured parameter updates (prefer Indian jewelry context: IS ring sizes 1-30, Aana bangle sizes 2-2 to 2-12, 22k_indian_916, jhumka, chandbali, mangalsutra, kundan_polki, navratna): "${transcript}". Supported metals: ${METALS.join(', ')}. Supported cuts: ${STONE_CUTS.join(', ')}. Supported settings: ${SETTINGS.join(', ')}. Supported types: ${JEWELRY_TYPES.join(', ')}. Supported band_profile: court, comfort-fit, knife-edge, flat, D-shape.`,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              spokenConfirmation: { type: Type.STRING },
-              updates: {
-                type: Type.OBJECT,
-                properties: {
-                  jewelry_type: { type: Type.STRING },
-                  subtype: { type: Type.STRING },
-                  metal: { type: Type.STRING },
-                  stone_cut: { type: Type.STRING },
-                  setting_type: { type: Type.STRING },
-                  band_profile: { type: Type.STRING },
-                  indian_ring_size: { type: Type.STRING },
-                  indian_bangle_size: { type: Type.STRING },
-                  milgrain_beading: { type: Type.BOOLEAN },
-                  gallery_rail: { type: Type.BOOLEAN },
-                  stone_carat_delta: { type: Type.NUMBER },
-                  band_width_delta: { type: Type.NUMBER },
-                  wall_thickness_delta: { type: Type.NUMBER },
-                  prong_count: { type: Type.INTEGER },
-                  opening_type: { type: Type.STRING },
-                  backing_type: { type: Type.STRING },
-                },
-              },
-            },
-            required: ['spokenConfirmation', 'updates'],
-          },
-        },
+      const { output } = await generateText({
+        model: AI_MODEL,
+        output: Output.object({ schema: VOICE_INTENT_SCHEMA }),
+        prompt: `Parse this spoken jewelry CAD command for a "${currentType || 'ring'}" into structured parameter updates (prefer Indian jewelry context: IS ring sizes 1-30, Aana bangle sizes 2-2 to 2-12, 22k_indian_916, jhumka, chandbali, mangalsutra, kundan_polki, navratna): "${transcript}". Supported metals: ${METALS.join(', ')}. Supported cuts: ${STONE_CUTS.join(', ')}. Supported settings: ${SETTINGS.join(', ')}. Supported types: ${JEWELRY_TYPES.join(', ')}. Supported band_profile: court, comfort-fit, knife-edge, flat, D-shape.`,
       });
 
-      res.json(JSON.parse((response.text ?? '{}').trim()));
+      res.json(output);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Voice parsing failed.';
       res.status(500).json({ error: message });
@@ -364,22 +324,90 @@ async function startServer() {
     return fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
   }
 
-  async function ensureKernels() {
-    const binDir = path.resolve(__dirname, 'engines', 'bin');
-    const cppBin = path.join(binDir, 'jcad_cpp_kernel');
-    const cppSrc = path.resolve(__dirname, 'engines', 'cpp', 'jcad_kernel.cpp');
-    const cBin = path.join(binDir, 'jcad_c_kernel');
-    const cSrc = path.resolve(__dirname, 'engines', 'c', 'jcad_c_metrology.c');
-    const pyScript = path.resolve(__dirname, 'engines', 'python', 'jcad_research_engine.py');
+  function isExecutable(filePath: string): boolean {
+    try {
+      fs.accessSync(filePath, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-    fs.mkdirSync(binDir, { recursive: true });
-    if (needsRebuild(cppSrc, cppBin)) {
-      await execFileAsync('g++', ['-O3', '-std=c++17', '-Wall', '-Wextra', cppSrc, '-o', cppBin, '-lm']);
+  const KERNEL_DIR = path.resolve(__dirname, 'engines', 'bin');
+  const KERNEL_BUILD_TIMEOUT_MS = 180_000;
+  const KERNEL_RUN_TIMEOUT_MS = 60_000;
+  const MAX_CONCURRENT_KERNEL_RUNS = 3;
+
+  const kernelPaths = {
+    cppBin: path.join(KERNEL_DIR, 'jcad_cpp_kernel'),
+    cBin: path.join(KERNEL_DIR, 'jcad_c_kernel'),
+    cppSrc: path.resolve(__dirname, 'engines', 'cpp', 'jcad_kernel.cpp'),
+    cSrc: path.resolve(__dirname, 'engines', 'c', 'jcad_c_metrology.c'),
+    pyScript: path.resolve(__dirname, 'engines', 'python', 'jcad_research_engine.py'),
+  };
+
+  let cKernelBuildFailed = false;
+  let kernelBuild: Promise<void> | null = null;
+
+  function kernelNeedsBuild(srcPath: string, binPath: string): boolean {
+    if (!fs.existsSync(srcPath)) return false;
+    return !isExecutable(binPath) || needsRebuild(srcPath, binPath);
+  }
+
+  async function compileKernel(compiler: string, args: string[], binPath: string) {
+    const tmpBin = `${binPath}.${process.pid}.${Date.now()}.tmp`;
+    await execFileAsync(compiler, [...args, '-o', tmpBin], { timeout: KERNEL_BUILD_TIMEOUT_MS });
+    fs.chmodSync(tmpBin, 0o755);
+    fs.renameSync(tmpBin, binPath);
+  }
+
+  async function buildStaleKernels() {
+    fs.mkdirSync(KERNEL_DIR, { recursive: true });
+    if (kernelNeedsBuild(kernelPaths.cppSrc, kernelPaths.cppBin)) {
+      await compileKernel('g++', ['-O3', '-std=c++17', '-Wall', '-Wextra', kernelPaths.cppSrc, '-lm'], kernelPaths.cppBin);
     }
-    if (needsRebuild(cSrc, cBin)) {
-      await execFileAsync('gcc', ['-O3', '-std=c11', '-pthread', '-Wall', '-Wextra', cSrc, '-o', cBin, '-lm']);
+    if (!cKernelBuildFailed && kernelNeedsBuild(kernelPaths.cSrc, kernelPaths.cBin)) {
+      try {
+        await compileKernel('gcc', ['-O3', '-std=c11', '-pthread', '-Wall', '-Wextra', kernelPaths.cSrc, '-lm'], kernelPaths.cBin);
+      } catch (err) {
+        cKernelBuildFailed = true;
+        console.warn('C11 metrology kernel failed to build; metrology endpoints are disabled.', err);
+      }
     }
-    return { cppBin, cBin, pyScript };
+  }
+
+  async function ensureKernels() {
+    const buildRequired =
+      kernelNeedsBuild(kernelPaths.cppSrc, kernelPaths.cppBin) ||
+      (!cKernelBuildFailed && kernelNeedsBuild(kernelPaths.cSrc, kernelPaths.cBin));
+    if (!kernelBuild && buildRequired) {
+      kernelBuild = buildStaleKernels().finally(() => {
+        kernelBuild = null;
+      });
+    }
+    await kernelBuild;
+    if (!isExecutable(kernelPaths.cppBin)) {
+      throw new Error('C++ CAD kernel is unavailable: the binary is missing or not executable.');
+    }
+    return kernelPaths;
+  }
+
+  let activeKernelRuns = 0;
+  const queuedKernelRuns: Array<() => void> = [];
+
+  async function runKernel(bin: string, args: string[], options: { maxBuffer: number }) {
+    if (activeKernelRuns < MAX_CONCURRENT_KERNEL_RUNS) {
+      activeKernelRuns++;
+    } else {
+      await new Promise<void>((resolve) => queuedKernelRuns.push(resolve));
+    }
+    try {
+      return await execFileAsync(bin, args, { ...options, timeout: KERNEL_RUN_TIMEOUT_MS });
+    } finally {
+      const next = queuedKernelRuns.shift();
+      if (next) next();
+      else activeKernelRuns--;
+    }
   }
 
   function compressBinaryStlNode(
@@ -548,14 +576,14 @@ async function startServer() {
         {
           id: 'c11',
           name: 'C11 Metrology & Euler-Bernoulli FEA (long double)',
-          runtime: fs.existsSync(cBin) ? 'Compiled Native Binary (gcc -O3, 1e-9 mm)' : 'Source Ready',
-          active: fs.existsSync(cBin),
+          runtime: isExecutable(cBin) ? 'Compiled Native Binary (gcc -O3, 1e-9 mm)' : 'Source Ready',
+          active: isExecutable(cBin),
         },
         {
           id: 'cpp17',
           name: 'C++17 B-Rep, Halo/Navratna & Relief Kernel',
-          runtime: fs.existsSync(cppBin) ? 'Compiled Native Binary (g++ -O3)' : 'Source Ready',
-          active: fs.existsSync(cppBin),
+          runtime: isExecutable(cppBin) ? 'Compiled Native Binary (g++ -O3)' : 'Source Ready',
+          active: isExecutable(cppBin),
         },
         {
           id: 'python3',
@@ -572,20 +600,20 @@ async function startServer() {
         {
           id: 'csharp_rhino',
           name: 'C# .NET 8 Rhino3dm NURBS Engine',
-          runtime: 'RhinoCommon / Rhino3dm .3dm Spec',
-          active: true,
+          runtime: 'Source spec only; not executed by this server',
+          active: false,
         },
         {
           id: 'java21',
           name: 'Java 21 DECIMAL128 Metrology Engine',
-          runtime: 'BigDecimal 34-Digit Spec + BIS 916',
-          active: true,
+          runtime: 'Source spec only; not executed by this server',
+          active: false,
         },
         {
           id: 'go_worker',
           name: 'Go 1.22 Concurrent Gateway',
-          runtime: 'Go Worker Pool Orchestrator',
-          active: true,
+          runtime: 'Source spec only; not executed by this server',
+          active: false,
         },
       ],
     });
@@ -594,12 +622,12 @@ async function startServer() {
   app.get('/api/cad/c-self-test', async (_req, res) => {
     try {
       const { cBin } = await ensureKernels();
-      if (!fs.existsSync(cBin)) {
+      if (!isExecutable(cBin)) {
         res.status(503).json({ error: 'C11 metrology binary not built.' });
         return;
       }
       const t0 = performance.now();
-      const { stdout } = await execFileAsync(cBin, ['self-test', '--json'], { maxBuffer: 2 * 1024 * 1024 });
+      const { stdout } = await runKernel(cBin, ['self-test', '--json'], { maxBuffer: 2 * 1024 * 1024 });
       const elapsedMs = Number((performance.now() - t0).toFixed(3));
       const parsed = JSON.parse(stdout.trim());
       res.json({ ...parsed, elapsedMs });
@@ -715,7 +743,7 @@ async function startServer() {
           '--out-glb', outGlb,
         ];
 
-        const { stdout } = await execFileAsync(cppBin, args, { maxBuffer: 40 * 1024 * 1024 });
+        const { stdout } = await runKernel(cppBin, args, { maxBuffer: 40 * 1024 * 1024 });
         const metrics = JSON.parse(stdout.trim());
         const stlBuf = fs.existsSync(outStl) ? fs.readFileSync(outStl) : Buffer.alloc(0);
         const glbBuf = fs.existsSync(outGlb) ? fs.readFileSync(outGlb) : Buffer.alloc(0);
@@ -777,7 +805,7 @@ async function startServer() {
         segments?: number;
       };
       const { cBin } = await ensureKernels();
-      if (!fs.existsSync(cBin)) {
+      if (!isExecutable(cBin)) {
         res.status(503).json({ error: 'C11 metrology binary not built.' });
         return;
       }
@@ -796,7 +824,7 @@ async function startServer() {
         '--segments', String(Math.round(Number(body.segments) || 360)),
       ];
       const t0 = performance.now();
-      const { stdout } = await execFileAsync(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 });
+      const { stdout } = await runKernel(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 });
       const elapsedMs = Number((performance.now() - t0).toFixed(3));
       const cMetrics = JSON.parse(stdout.trim());
       res.json({ ...cMetrics, elapsedMs });
@@ -849,7 +877,7 @@ async function startServer() {
 
       const t0 = performance.now();
       const [cOut, pythonResearch] = await Promise.all([
-        fs.existsSync(cBin) ? execFileAsync(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }) : Promise.resolve({ stdout: '{}' }),
+        isExecutable(cBin) ? runKernel(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }) : Promise.resolve({ stdout: '{}' }),
         fs.existsSync(pyScript)
           ? runPythonResearch(
               {
@@ -996,9 +1024,9 @@ async function startServer() {
       ];
 
       const [cppRes, cRes] = await Promise.all([
-        execFileAsync(cppBin, args, { maxBuffer: 40 * 1024 * 1024 }),
-        fs.existsSync(cBin)
-          ? execFileAsync(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }).catch(() => null)
+        runKernel(cppBin, args, { maxBuffer: 40 * 1024 * 1024 }),
+        isExecutable(cBin)
+          ? runKernel(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }).catch(() => null)
           : Promise.resolve(null),
       ]);
 
@@ -1186,9 +1214,9 @@ async function startServer() {
       ];
 
       const [cppRes, cRes] = await Promise.all([
-        execFileAsync(cppBin, args, { maxBuffer: 40 * 1024 * 1024 }),
-        fs.existsSync(cBin)
-          ? execFileAsync(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }).catch(() => null)
+        runKernel(cppBin, args, { maxBuffer: 40 * 1024 * 1024 }),
+        isExecutable(cBin)
+          ? runKernel(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }).catch(() => null)
           : Promise.resolve(null),
       ]);
 
@@ -1244,6 +1272,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`J CAD Studio running on http://0.0.0.0:${PORT}`);
+    ensureKernels().catch((err) => console.error('Native kernel build failed:', err));
   });
 }
 
