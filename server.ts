@@ -12,6 +12,7 @@ import { z } from 'zod';
 
 const execFileAsync = promisify(execFile);
 
+dotenv.config({ path: '.env.development.local' });
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
