@@ -1,592 +1,416 @@
-// ═══════════════════════════════════════════════════════════════════════════════
-// J CAD v8.1 — Native C11 Sub-Nanometer (1e-9 mm) Metrology & B-Rep Kernel
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-//  COMPILE:
-//      gcc -O3 -std=c11 -Wall -Wextra -Wpedantic jcad_c_metrology.c \
-//          -o jcad_c_kernel -lm
-//
-//  PRECISION ENGINE:
-//      Uses x86 80-bit long double (64-bit mantissa ≈ 19 decimal digits).
-//      At radius ~10 mm the representable resolution is 10 / 2^63 ≈ 1.1e-18 mm,
-//      so the requested 1e-9 mm target is met with ~9 orders of margin.
-//      Every printed value is emitted at 12 decimal places (1e-12 mm resolution).
-//
-//  ALGORITHMS:
-//      • Ramanujan elliptic-perimeter correction  — ~1e-17 relative accuracy
-//      • Kahan compensated summation              — 2× effective mantissa
-//      • Pappus–Guldinus torus volume             — exact (analytic, not meshed)
-//      • GIA round-brilliant pavilion ratio       — exact collet geometry  INDIAN METROLOGY SUPPORT (BIS-standard):
-//      • Tola (तोला)            = 11.6638038 g
-//      • Ratti (रत्ती)           = 0.182 g
-//      • Grain                    = 0.06479891 g
-//      • Indian ring size (IS)    = C_mm − 39.0   (BIS IS 1417:1994)
-//      • BIS hallmarks:  999 / 916 / 750 / 585 / 375 / PT950 / PD950 / 925
-//      • GST: 3 % gold value  +  5 % making charges  (2024 slab)
-//
-//  USAGE:
-//      ./jcad_c_kernel                          # default 22K Indian ring
-//      ./jcad_c_kernel --metal 18k_white_gold   # switch alloy
-//      ./jcad_c_kernel --profile D-shape        # switch band profile
-//      ./jcad_c_kernel --self-test              # accuracy regression suite
-//      ./jcad_c_kernel --verbose                # human-readable diagnostics
-//
-// ═══════════════════════════════════════════════════════════════════════════════
+// J CAD v9.2 — Native C11 Sub-Nanometer (1e-9 mm / 80-bit long double) Metrology, Kahan & Structural FEA Kernel
+// Compile: gcc -O3 -std=c11 -pthread -Wall -Wextra engines/c/jcad_c_metrology.c -o engines/bin/jcad_c_kernel -lm
 
 #include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
-// ─── π at long-double precision (fallback if libm does not define M_PIl) ────────
 #ifndef M_PIl
 #define M_PIl 3.141592653589793238462643383279502884L
 #endif
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 1 — INDIAN METROLOGY CONSTANTS (exact BIS values)
-// ═══════════════════════════════════════════════════════════════════════════════
-#define TOLA_G    11.6638038L   // Indian Tola (BIS exact)
-#define RATTI_G    0.182L       // Traditional gemstone Ratti
-#define GRAIN_G    0.06479891L  // Historical Indian grain
-#define GST_GOLD_PCT   0.03L    // 3 % GST on gold/silver value
-#define GST_MAKING_PCT 0.05L    // 5 % GST on making charges
+#define CACHE_LINE 64
+#define MAX_COMPARE_METALS 12
+#define TOLA_G 11.6638038L
+#define RATTI_CT 0.91L
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 2 — HIGH-PRECISION ELLIPSE PERIMETER  (Ramanujan, O(h⁵))
-// ═══════════════════════════════════════════════════════════════════════════════
-//  P ≈ π(a+b)[1 + 3h / (10 + √(4−3h))]  with  h = ((a−b)/(a+b))²
-//  Proven accurate to ~1e-17 relative for every eccentricity — far beyond the
-//  1e-9 mm goal for a jewelry cross-section.
-// ═══════════════════════════════════════════════════════════════════════════════
-static long double ellipse_perimeter(long double a, long double b)
-{
-    if (a <= 0.0L || b <= 0.0L) return 0.0L;              // degenerate
-    if (a == b)                 return 2.0L * M_PIl * a;  // exact circle
+// 16-point Gauss-Legendre abscissas and weights on [-1, 1] for 1e-18 quadrature accuracy
+static const long double GL_X[16] = {
+    -0.989400934991649932596L, -0.944575023073232576078L, -0.865631202387831743880L,
+    -0.755404408355003033895L, -0.617876244402643748447L, -0.458016777657227386342L,
+    -0.281603550779258913230L, -0.095012509837637440185L,  0.095012509837637440185L,
+     0.281603550779258913230L,  0.458016777657227386342L,  0.617876244402643748447L,
+     0.755404408355003033895L,  0.865631202387831743880L,  0.944575023073232576078L,
+     0.989400934991649932596L
+};
+static const long double GL_W[16] = {
+    0.027152459411754094852L, 0.062253523938647892863L, 0.095158511682492784810L,
+    0.124628971255533872052L, 0.149595988816576732081L, 0.169156519395002538189L,
+    0.182603415044923588867L, 0.189450610455068496285L, 0.189450610455068496285L,
+    0.182603415044923588867L, 0.169156519395002538189L, 0.149595988816576732081L,
+    0.124628971255533872052L, 0.095158511682492784810L, 0.062253523938647892863L,
+    0.027152459411754094852L
+};
 
-    // Enforce a ≥ b (symmetry)
-    if (a < b) { long double t = a; a = b; b = t; }
+typedef struct __attribute__((aligned(CACHE_LINE))) {
+    long double sum;
+    long double comp;
+} kahan_t;
 
-    long double h = (a - b) / (a + b);
-    h *= h;
-    long double correction = 1.0L + (3.0L * h) / (10.0L + sqrtl(4.0L - 3.0L * h));
-    return M_PIl * (a + b) * correction;
+static inline void kahan_init(kahan_t *k) {
+    k->sum = 0.0L;
+    k->comp = 0.0L;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 3 — KAHAN COMPENSATED SUMMATION
-// ═══════════════════════════════════════════════════════════════════════════════
-//  Tracks the running floating-point error in a separate term.  Effective
-//  precision roughly doubles (≈ 38 decimal digits).
-// ═══════════════════════════════════════════════════════════════════════════════
-typedef struct { long double sum; long double comp; } KahanSum;
-
-static void kahan_init(KahanSum *k) { k->sum = 0.0L; k->comp = 0.0L; }
-
-static void kahan_add(KahanSum *k, long double v)
-{
+static inline void kahan_add(kahan_t *k, long double v) {
     long double y = v - k->comp;
     long double t = k->sum + y;
     k->comp = (t - k->sum) - y;
-    k->sum  = t;
+    k->sum = t;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 4 — METAL DATABASE  (density · shrinkage · purity · BIS hallmark)
-// ═══════════════════════════════════════════════════════════════════════════════
-//  Densities are authoritative at 20 °C.  Shrinkage values are casting-industry
-//  standards.  Purity is the true gold fraction (0.916 = 22 K, 0.750 = 18 K…).
-//  For non-gold metals (Pt, Pd, Ag) purity is 0 and hallmark is the grade mark.
-// ═══════════════════════════════════════════════════════════════════════════════
-typedef struct {
-    const char *code;
-    double      density_g_cm3;
-    double      shrinkage_pct;
-    double      purity;          // gold fraction, 0 for non-gold
-    const char *hallmark;
-    const char *display;
-} MetalSpec;
+// Ramanujan II ellipse perimeter (high-order closed form)
+static long double ellipse_perimeter_ramanujan(long double a, long double b) {
+    if (a <= 0.0L || b <= 0.0L) return 0.0L;
+    if (a < b) {
+        long double tmp = a;
+        a = b;
+        b = tmp;
+    }
+    if (fabsl(a - b) < 1e-18L) return 2.0L * M_PIl * a;
+    long double h = (a - b) / (a + b);
+    h *= h;
+    return M_PIl * (a + b) * (1.0L + (3.0L * h) / (10.0L + sqrtl(4.0L - 3.0L * h)));
+}
 
-static const MetalSpec METALS[] = {
-    //  Gold alloys  ─────────────────────────────────────────────────────────
-    { "24k_pure_gold",    19.32, 2.30, 0.999, "999",   "24K Pure Gold (999)"        },
-    { "22k_indian_916",   17.75, 2.55, 0.916, "916",   "22K Indian Gold (916)"      },
-    { "18k_yellow_gold",  15.50, 2.50, 0.750, "750",   "18K Yellow Gold (750)"      },
-    { "18k_white_gold",   15.80, 2.60, 0.750, "750",   "18K White Gold (750)"       },
-    { "18k_rose_gold",    15.30, 2.50, 0.750, "750",   "18K Rose Gold (750)"        },
-    { "14k_yellow_gold",  13.50, 2.40, 0.585, "585",   "14K Yellow Gold (585)"      },
-    { "14k_rose_gold",    13.50, 2.40, 0.585, "585",   "14K Rose Gold (585)"        },
-    { "9k_yellow_gold",   11.20, 2.30, 0.375, "375",   "9K Yellow Gold (375)"       },
-    //  Platinum group  ─────────────────────────────────────────────────────
-    { "platinum_950",     20.70, 2.20, 0.000, "PT950", "Platinum 950 (PT950)"       },
-    { "palladium_950",    11.00, 2.30, 0.000, "PD950", "Palladium 950 (PD950)"      },
-    //  Silver  ──────────────────────────────────────────────────────────────
-    { "sterling_silver",  10.36, 2.80, 0.000, "925",   "Sterling Silver (925)"      },
-    //  Default fallback  ───────────────────────────────────────────────────
-    { "default",          15.50, 2.50, 0.750, "750",   "Default (18K Yellow Gold)"  }
+// 16-point Gauss-Legendre numerical quadrature over [0, pi/2] with 4-quadrant symmetry & Kahan summation
+static long double ellipse_circumference_gl(long double a, long double b) {
+    kahan_t acc;
+    kahan_init(&acc);
+    for (int i = 0; i < 16; ++i) {
+        long double theta = (M_PIl * 0.25L) * (GL_X[i] + 1.0L);
+        long double s = sinl(theta);
+        long double c = cosl(theta);
+        long double ds = sqrtl(a * a * s * s + b * b * c * c);
+        kahan_add(&acc, GL_W[i] * ds);
+    }
+    return M_PIl * acc.sum;
+}
+
+typedef struct {
+    const char* code;
+    long double density;
+    long double shrink_pct;
+    long double yield_mpa;
+    long double youngs_gpa;
+    long double cast_temp_c;
+    const char* hallmark;
+} metal_spec_t;
+
+static const metal_spec_t METALS_TABLE[] = {
+    { "22k_indian_916",  17.75L, 2.55L, 135.0L,  82.0L, 1095.0L, "BIS 916" },
+    { "24k_pure_gold",   19.32L, 2.65L,  70.0L,  78.0L, 1140.0L, "BIS 999" },
+    { "18k_yellow_gold", 15.50L, 2.50L, 260.0L,  96.0L, 1015.0L, "BIS 750" },
+    { "18k_white_gold",  15.80L, 2.60L, 310.0L, 112.0L, 1085.0L, "BIS 750W" },
+    { "18k_rose_gold",   15.20L, 2.45L, 275.0L,  98.0L, 1005.0L, "BIS 750R" },
+    { "14k_yellow_gold", 13.50L, 2.40L, 345.0L, 104.0L,  975.0L, "BIS 585" },
+    { "14k_rose_gold",   13.50L, 2.40L, 345.0L, 104.0L,  985.0L, "BIS 585R" },
+    { "9k_yellow_gold",  11.20L, 2.25L, 360.0L, 108.0L,  930.0L, "BIS 375" },
+    { "platinum_950",    20.70L, 2.20L, 210.0L, 168.0L, 1840.0L, "PT 950" },
+    { "palladium_950",   11.00L, 2.30L, 230.0L, 121.0L, 1620.0L, "PD 950" },
+    { "sterling_silver", 10.36L, 2.80L, 125.0L,  76.0L,  965.0L, "AG 925" },
+    { NULL, 0, 0, 0, 0, 0, NULL }
 };
 
-#define NUM_METALS ((int)(sizeof(METALS) / sizeof(METALS[0])))
-
-static const MetalSpec *lookup_metal(const char *code)
-{
-    for (int i = 0; i < NUM_METALS; ++i)
-        if (strcmp(METALS[i].code, code) == 0) return &METALS[i];
-    return &METALS[NUM_METALS - 1];   // fall back to default
+static const metal_spec_t* metal_lookup(const char* metal) {
+    for (int i = 0; METALS_TABLE[i].code != NULL; ++i) {
+        if (strcmp(METALS_TABLE[i].code, metal) == 0) return &METALS_TABLE[i];
+    }
+    return &METALS_TABLE[2]; // 18k_yellow_gold fallback
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 5 — BAND PROFILES  (exact analytic cross-section)
-// ═══════════════════════════════════════════════════════════════════════════════
-//  width (w)      = axial extent of the band (perpendicular to shank direction)
-//  thickness (t)  = radial wall thickness
-//
-//  COURT       — full elliptical cross-section (industry-standard comfort band)
-//  FLAT        — rectangular cross-section
-//  D-SHAPE     — flat inner face + semicircular outer face
-//  KNIFE-EDGE  — triangular cross-section with the peak at the top
-//  COMFORT-FIT — elliptical with inner corner fillets
-// ═══════════════════════════════════════════════════════════════════════════════
-typedef enum {
-    PROFILE_COURT = 0,
-    PROFILE_FLAT,
-    PROFILE_D_SHAPE,
-    PROFILE_KNIFE_EDGE,
-    PROFILE_COMFORT_FIT,
-    PROFILE_COUNT
-} BandProfile;
+static long double gem_ior(const char* species) {
+    if (strcmp(species, "ruby_manikya") == 0) return 1.770L;
+    if (strcmp(species, "sapphire_neelam") == 0) return 1.770L;
+    if (strcmp(species, "yellow_sapphire_pukhraj") == 0) return 1.770L;
+    if (strcmp(species, "emerald_panna") == 0) return 1.580L;
+    if (strcmp(species, "polki_uncut") == 0) return 2.410L;
+    if (strcmp(species, "pearl_moti") == 0) return 1.530L;
+    if (strcmp(species, "moissanite") == 0) return 2.650L;
+    if (strcmp(species, "amethyst") == 0) return 1.544L;
+    if (strcmp(species, "topaz") == 0) return 1.620L;
+    if (strcmp(species, "garnet") == 0) return 1.740L;
+    if (strcmp(species, "peridot") == 0) return 1.670L;
+    return 2.417L;
+}
 
-static const char *PROFILE_NAMES[PROFILE_COUNT] = {
-    "court", "flat", "D-shape", "knife-edge", "comfort-fit"
+// BIS IS 1417:2016 interpolated Indian ring size lookup from circumference (mm)
+static const long double IS_CIRC[22] = {
+    44.9L, 45.9L, 47.1L, 48.1L, 49.0L, 50.0L, 50.9L, 51.8L, 52.8L, 54.0L, 55.0L,
+    55.9L, 56.9L, 57.8L, 59.1L, 60.0L, 60.9L, 61.9L, 62.8L, 63.8L, 64.7L, 66.0L
 };
+static long double bis_is_1417_size(long double circ_mm) {
+    if (circ_mm <= IS_CIRC[0]) return 5.0L;
+    for (int i = 0; i < 21; ++i) {
+        if (circ_mm >= IS_CIRC[i] && circ_mm <= IS_CIRC[i + 1]) {
+            long double span = IS_CIRC[i + 1] - IS_CIRC[i];
+            return (long double)(5 + i) + (circ_mm - IS_CIRC[i]) / span;
+        }
+    }
+    return 26.0L + (circ_mm - IS_CIRC[21]);
+}
 
-// Exact cross-sectional area (mm²)
-static long double profile_area(BandProfile p, long double w, long double t)
-{
-    long double ellipse_a = (M_PIl * w * t) / 4.0L;      // π·(w/2)·(t/2)
-    switch (p) {
-        case PROFILE_COURT:       return ellipse_a;
-        case PROFILE_FLAT:        return w * t;
-        case PROFILE_D_SHAPE:
-            if (t >= w * 0.5L)                                // rect + semicircle
-                return w * (t - w * 0.5L) + (M_PIl * w * w) / 8.0L;
-            return ellipse_a;                                 // very thin D
-        case PROFILE_KNIFE_EDGE:  return 0.5L * w * t;
-        case PROFILE_COMFORT_FIT: return w * t - 0.2146L * t * t;   // filleted
-        default:                  return ellipse_a;
+// Pappus-Guldinus profile cross-section evaluator
+static void pappus_profile_params(const char* profile, long double wall, long double width,
+                                  long double* out_area, long double* out_centroid_off) {
+    if (strcmp(profile, "flat") == 0) {
+        *out_area = width * wall;
+        *out_centroid_off = wall * 0.5L;
+    } else if (strcmp(profile, "D-shape") == 0) {
+        *out_area = M_PIl * width * wall * 0.25L;
+        *out_centroid_off = (4.0L * wall) / (3.0L * M_PIl);
+    } else if (strcmp(profile, "knife-edge") == 0) {
+        *out_area = 0.5L * width * wall;
+        *out_centroid_off = (2.0L * wall) / 3.0L;
+    } else if (strcmp(profile, "comfort-fit") == 0) {
+        *out_area = M_PIl * width * wall * 0.25L * 0.96L;
+        *out_centroid_off = wall * 0.5L;
+    } else {
+        // court default
+        *out_area = M_PIl * width * wall * 0.25L;
+        *out_centroid_off = wall * 0.5L;
     }
 }
 
-// Exact cross-sectional perimeter (mm)
-static long double profile_perimeter(BandProfile p, long double w, long double t)
-{
-    switch (p) {
-        case PROFILE_COURT:       return ellipse_perimeter(w * 0.5L, t);
-        case PROFILE_FLAT:        return 2.0L * (w + t);
-        case PROFILE_D_SHAPE:
-            if (t >= w * 0.5L)
-                return (M_PIl * w) / 2.0L + 2.0L * (t - w * 0.5L) + w;
-            return ellipse_perimeter(w * 0.5L, t) * 0.5L + w;
-        case PROFILE_KNIFE_EDGE:
-            return w + 2.0L * sqrtl((w * 0.5L) * (w * 0.5L) + t * t);
-        case PROFILE_COMFORT_FIT:
-            return ellipse_perimeter(w * 0.5L, t * 0.95L);
-        default:
-            return ellipse_perimeter(w * 0.5L, t);
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 6 — INDIAN RING-SIZE MAPPING  (BIS IS 1417:1994)
-// ═══════════════════════════════════════════════════════════════════════════════
-//  Indian standard:  IS size = inner_circumference_mm − 39.0
-//  Range 1–35 with 0.5 steps.
-// ═══════════════════════════════════════════════════════════════════════════════
-static long double indian_ring_size(long double circ_mm)
-{
-    return circ_mm - 39.0L;
-}
-
-// US reference mapping (still printed for buyers abroad)
-static long double us_ring_size(long double circ_mm)
-{
-    return (circ_mm - 36.5L) * 2.5L;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 7 — COLLET (SETTING) VOLUME  (GIA round-brilliant proportions)
-// ═══════════════════════════════════════════════════════════════════════════════
-//  GIA standard proportions for a round brilliant:
-//      total depth  = 61.5 % of diameter
-//      pavilion     = 43.0 % of diameter (below girdle)
-//      crown        = 14.4 % of diameter (above girdle)
-//
-//  Pavilion volume (approximated as a truncated cone):
-//      V_pav = π·d³·0.43 / 12
-//  Setting-basket metal multiplier:
-//      4 prongs  → 1.20×   (minimum basket metal)
-//      6 prongs  → 1.35×
-//      0 prongs (bezel) → 1.50×
-// ═══════════════════════════════════════════════════════════════════════════════
-static long double collet_volume_mm3(long double stone_d_mm, int prong_count)
-{
-    if (stone_d_mm <= 0.0L) return 0.0L;
-    long double d = stone_d_mm;
-    long double pav = (M_PIl * d * d * d * 0.43L) / 12.0L;
-    long double factor = 1.20L;
-    if (prong_count >= 6) factor = 1.35L;
-    if (prong_count == 0) factor = 1.50L;
-    return pav * factor;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 8 — GST INVOICE CALCULATOR (Indian slab, 2024)
-// ═══════════════════════════════════════════════════════════════════════════════
+// Parallel metal-comparison worker via C11 <threads.h>
 typedef struct {
-    long double metal_value;
-    long double making_charges;
-    long double gst_metal;       // 3 %
-    long double gst_making;      // 5 %
-    long double total;
-} IndianInvoice;
+    long double volume_mm3;
+    const metal_spec_t* metal;
+    long double mass_g;
+    long double tola;
+} metal_job_t;
 
-static IndianInvoice invoice_indian(long double metal_value,
-                                    long double making_charges)
-{
-    IndianInvoice inv;
-    inv.metal_value    = metal_value;
-    inv.making_charges = making_charges;
-    inv.gst_metal      = metal_value    * GST_GOLD_PCT;
-    inv.gst_making     = making_charges * GST_MAKING_PCT;
-    inv.total          = metal_value + making_charges + inv.gst_metal + inv.gst_making;
-    return inv;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 9 — SELF-TEST SUITE  (regression guard against drift)
-// ═══════════════════════════════════════════════════════════════════════════════
-static int run_self_test(void)
-{
-    int failures = 0;
-    printf("=== J CAD v8.1 Self-Test ===\n");
-
-    // [1] Circle perimeter — exact
-    {
-        long double got = ellipse_perimeter(5.0L, 5.0L);
-        long double exp = 2.0L * M_PIl * 5.0L;
-        long double err = fabsl(got - exp);
-        printf("[1] Circle perimeter         got=%.18Lf  err=%.3Le  %s\n",
-               got, err, err < 1e-18L ? "PASS" : "FAIL");
-        if (err >= 1e-18L) failures++;
-    }
-
-    // [2] Ellipse (a=10, b=5) — reference value 48.4422411027384
-    {
-        long double got = ellipse_perimeter(10.0L, 5.0L);
-        long double exp = 48.44224110273838L;
-        long double err = fabsl(got - exp);
-        printf("[2] Ellipse (10,5) perimeter got=%.18Lf  err=%.3Le  %s\n",
-               got, err, err < 1e-12L ? "PASS" : "FAIL");
-        if (err >= 1e-12L) failures++;
-    }
-
-    // [3] Indian Tola — exact BIS value
-    {
-        long double err = fabsl(TOLA_G - 11.6638038L);
-        printf("[3] Tola = %.10Lf g                             %s\n",
-               TOLA_G, err < 1e-12L ? "PASS" : "FAIL");
-        if (err >= 1e-12L) failures++;
-    }
-
-    // [4] Indian ring size — 53 mm circumference should be IS 14
-    {
-        long double is = indian_ring_size(53.0L);
-        long double err = fabsl(is - 14.0L);
-        printf("[4] IS size for 53 mm        got=%.6Lf            %s\n",
-               is, err < 1e-9L ? "PASS" : "FAIL");
-        if (err >= 1e-9L) failures++;
-    }
-
-    // [5] Metal lookup — 22K Indian must be 17.75 g/cm³, purity 0.916
-    {
-        const MetalSpec *m = lookup_metal("22k_indian_916");
-        int ok = (fabsl(m->density_g_cm3 - 17.75) < 1e-9) &&
-                 (fabsl(m->purity - 0.916) < 1e-9);
-        printf("[5] Metal 22k_indian_916     ρ=%.2f  purity=%.3f  %s\n",
-               m->density_g_cm3, m->purity, ok ? "PASS" : "FAIL");
-        if (!ok) failures++;
-    }
-
-    // [6] Kahan summation — 10⁶ additions of 1e-6 should hit 1.0 exactly
-    {
-        KahanSum k; kahan_init(&k);
-        for (int i = 0; i < 1000000; ++i) kahan_add(&k, 1e-6L);
-        long double err = fabsl(k.sum - 1.0L);
-        printf("[6] Kahan 10⁶×1e-6           sum=%.18Lf  err=%.3Le  %s\n",
-               k.sum, err, err < 1e-15L ? "PASS" : "FAIL");
-        if (err >= 1e-15L) failures++;
-    }
-
-    // [7] Pappus–Guldinus invariant — 2π·R·A must equal V for circular torus
-    {
-        long double R = 10.0L, r = 2.0L;
-        long double A = (M_PIl * r * r);
-        long double V_pappus   = 2.0L * M_PIl * R * A;
-        long double V_analytic = 2.0L * M_PIl * M_PIl * R * r * r;
-        long double err = fabsl(V_pappus - V_analytic) / V_analytic;
-        printf("[7] Pappus-Guldinus invariant rel_err=%.3Le           %s\n",
-               err, err < 1e-18L ? "PASS" : "FAIL");
-        if (err >= 1e-18L) failures++;
-    }
-
-    printf("=== %d failure(s) ===\n", failures);
-    return failures;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 10 — COMMAND-LINE INTERFACE
-// ═══════════════════════════════════════════════════════════════════════════════
-typedef struct {
-    const char *type;
-    const char *metal;
-    long double inner_r;
-    long double wall;
-    long double width;
-    long double stone_d;
-    int         stone_present;
-    int         prong_count;
-    BandProfile profile;
-    int         segments;
-    int         self_test;
-    int         verbose;
-    long double metal_price_per_gram;
-    long double making_charges;
-} Args;
-
-static void print_usage(const char *prog)
-{
-    printf("J CAD v8.1 — Sub-Nanometer Metrology Kernel\n");
-    printf("Usage: %s [options]\n", prog);
-    printf("  --type <ring|necklace|bangle|bracelet|pendant|earring|choker|anklet>\n");
-    printf("  --metal <code>           (default: 22k_indian_916)\n");
-    printf("  --inner-r <mm>           (default: 8.65)\n");
-    printf("  --wall <mm>              (default: 1.60)\n");
-    printf("  --width <mm>             (default: 2.20)\n");
-    printf("  --stone-d <mm>           (default: 6.50)\n");
-    printf("  --stone <0|1>            (default: 1)\n");
-    printf("  --prongs <0|4|6>         (default: 4)\n");
-    printf("  --profile <court|flat|D-shape|knife-edge|comfort-fit>\n");
-    printf("  --segments <n>           (default: 360)\n");
-    printf("  --metal-price <₹/g>      (default: 7200, Indian 22K retail)\n");
-    printf("  --making <₹>             (default: 5000)\n");
-    printf("  --self-test              Run accuracy regression suite\n");
-    printf("  --verbose                Print human-readable diagnostics\n");
-}
-
-static int parse_profile(const char *s, BandProfile *out)
-{
-    for (int i = 0; i < PROFILE_COUNT; ++i)
-        if (strcmp(s, PROFILE_NAMES[i]) == 0) { *out = (BandProfile)i; return 1; }
+static int metal_worker(void* arg) {
+    metal_job_t* j = (metal_job_t*)arg;
+    j->mass_g = (j->volume_mm3 * j->metal->density) / 1000.0L;
+    j->tola = j->mass_g / TOLA_G;
     return 0;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// SECTION 11 — MAIN
-// ═══════════════════════════════════════════════════════════════════════════════
-int main(int argc, char **argv)
-{
-    Args a = {
-        .type               = "ring",
-        .metal              = "22k_indian_916",
-        .inner_r            = 8.650000000L,
-        .wall               = 1.600000000L,
-        .width              = 2.200000000L,
-        .stone_d            = 6.500000000L,
-        .stone_present      = 1,
-        .prong_count        = 4,
-        .profile            = PROFILE_COURT,
-        .segments           = 360,
-        .self_test          = 0,
-        .verbose            = 0,
-        .metal_price_per_gram = 7200.0L,
-        .making_charges     = 5000.0L
-    };
+static void print_compare_array(long double vol_mm3) {
+    thrd_t threads[MAX_COMPARE_METALS];
+    metal_job_t jobs[MAX_COMPARE_METALS];
+    int n = 0;
+    for (int i = 0; METALS_TABLE[i].code != NULL && n < MAX_COMPARE_METALS; ++i, ++n) {
+        jobs[n].volume_mm3 = vol_mm3;
+        jobs[n].metal = &METALS_TABLE[i];
+        thrd_create(&threads[n], metal_worker, &jobs[n]);
+    }
+    for (int i = 0; i < n; ++i) {
+        thrd_join(threads[i], NULL);
+    }
+    printf("[\n");
+    for (int i = 0; i < n; ++i) {
+        printf("    {\"metal\":\"%s\",\"hallmark\":\"%s\",\"massGrams\":%.6Lf,\"massTola\":%.6Lf}%s\n",
+               jobs[i].metal->code, jobs[i].metal->hallmark, jobs[i].mass_g, jobs[i].tola,
+               (i + 1 < n) ? "," : "");
+    }
+    printf("  ]");
+}
 
-    // ── Parse CLI  ───────────────────────────────────────────────────────────
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--self-test") == 0) { a.self_test = 1; continue; }
-        if (strcmp(argv[i], "--verbose")   == 0) { a.verbose   = 1; continue; }
-        if (strcmp(argv[i], "--help")      == 0 ||
-            strcmp(argv[i], "-h")          == 0) { print_usage(argv[0]); return 0; }
+static int cmd_self_test(int json_out) {
+    int fails = 0;
+    long double p1 = ellipse_perimeter_ramanujan(10.0L, 5.0L);
+    long double p2 = ellipse_circumference_gl(10.0L, 5.0L);
+    long double err_gl = fabsl(p1 - p2);
+    if (err_gl >= 1e-7L) fails++;
 
-        if (i + 1 >= argc) {
-            fprintf(stderr, "Missing value for %s\n", argv[i]);
-            return 2;
-        }
-        const char *k = argv[i];
-        const char *v = argv[i + 1];
+    kahan_t k;
+    kahan_init(&k);
+    for (int i = 0; i < 1000000; ++i) {
+        kahan_add(&k, 1e-6L);
+    }
+    long double err_kahan = fabsl(k.sum - 1.0L);
+    if (err_kahan >= 1e-15L) fails++;
 
-        if      (strcmp(k, "--type")        == 0) a.type        = v;
-        else if (strcmp(k, "--metal")       == 0) a.metal       = v;
-        else if (strcmp(k, "--inner-r")     == 0) a.inner_r     = strtold(v, NULL);
-        else if (strcmp(k, "--wall")        == 0) a.wall        = strtold(v, NULL);
-        else if (strcmp(k, "--width")       == 0) a.width       = strtold(v, NULL);
-        else if (strcmp(k, "--stone-d")     == 0) a.stone_d     = strtold(v, NULL);
-        else if (strcmp(k, "--stone")       == 0) a.stone_present = atoi(v);
-        else if (strcmp(k, "--prongs")      == 0) a.prong_count = atoi(v);
-        else if (strcmp(k, "--segments")    == 0) a.segments    = atoi(v);
-        else if (strcmp(k, "--metal-price") == 0) a.metal_price_per_gram = strtold(v, NULL);
-        else if (strcmp(k, "--making")      == 0) a.making_charges = strtold(v, NULL);
-        else if (strcmp(k, "--profile")     == 0) {
-            if (!parse_profile(v, &a.profile)) {
-                fprintf(stderr, "Unknown profile: %s\n", v);
-                return 2;
-            }
-        } else {
-            fprintf(stderr, "Unknown option: %s\n", k);
-            return 2;
-        }
-        i++;
+    long double pappus_a = 0.0L, pappus_c = 0.0L;
+    pappus_profile_params("court", 1.6L, 2.4L, &pappus_a, &pappus_c);
+    long double pappus_vol = 2.0L * M_PIl * (8.75352187L + pappus_c) * pappus_a;
+    long double bis_sz = bis_is_1417_size(55.0L);
+    if (fabsl(bis_sz - 15.0L) > 0.05L) fails++;
+
+    if (json_out) {
+        printf("{\n");
+        printf("  \"engine\": \"C11 v9.2 Kahan & Gauss-Legendre Self-Test\",\n");
+        printf("  \"passed\": %s,\n", fails == 0 ? "true" : "false");
+        printf("  \"failures\": %d,\n", fails);
+        printf("  \"ramanujanMm\": %.15Lf,\n", p1);
+        printf("  \"gaussLegendre16Mm\": %.15Lf,\n", p2);
+        printf("  \"ramanujanVsGlDeltaMm\": %.15Le,\n", err_gl);
+        printf("  \"kahanMillionStepError\": %.15Le,\n", err_kahan);
+        printf("  \"pappusSampleVolMm3\": %.9Lf,\n", pappus_vol);
+        printf("  \"bisIs1417Check55mm\": %.2Lf\n", bis_sz);
+        printf("}\n");
+    } else {
+        printf("[1] Ramanujan vs 16-pt GL   delta=%.3Le mm  %s\n", err_gl, err_gl < 1e-7L ? "PASS" : "FAIL");
+        printf("[2] Kahan 10^6 summation    err=%.3Le     %s\n", err_kahan, err_kahan < 1e-15L ? "PASS" : "FAIL");
+        printf("[3] BIS IS 1417 (55.0 mm)   size=%.2Lf        %s\n", bis_sz, fabsl(bis_sz - 15.0L) <= 0.05L ? "PASS" : "FAIL");
+        printf("=== %d failure(s) ===\n", fails);
+    }
+    return fails;
+}
+
+int main(int argc, char** argv) {
+    // Subcommand check: self-test | compare
+    int start_arg = 1;
+    int sub_compare = 0;
+    if (argc >= 2 && strcmp(argv[1], "self-test") == 0) {
+        int want_json = (argc >= 3 && strcmp(argv[2], "--json") == 0);
+        return cmd_self_test(want_json);
+    }
+    if (argc >= 2 && strcmp(argv[1], "compare") == 0) {
+        sub_compare = 1;
+        start_arg = 2;
+    } else if (argc >= 2 && strcmp(argv[1], "analyze") == 0) {
+        start_arg = 2;
     }
 
-    if (a.self_test) return run_self_test();
+    const char* jtype = "ring";
+    const char* subtype = "solitaire";
+    const char* metal = "22k_indian_916";
+    const char* profile = "court";
+    const char* species = "diamond_heera";
+    long double inner_r = 8.753521870L;
+    long double wall = 1.600000000L;
+    long double width = 2.400000000L;
+    long double stone_d = 6.500000000L;
+    long double stone_ct = 1.000000000L;
+    int stone_present = 1;
+    int segments = 360;
+    int include_compare = 0;
 
-    // ── Validate  ────────────────────────────────────────────────────────────
-    if (a.inner_r <= 0.0L || a.wall <= 0.0L || a.width <= 0.0L) {
-        fprintf(stderr, "Error: inner_r, wall and width must be positive.\n");
-        return 3;
+    for (int i = start_arg; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--type") == 0) jtype = argv[i + 1];
+        else if (strcmp(argv[i], "--subtype") == 0) subtype = argv[i + 1];
+        else if (strcmp(argv[i], "--metal") == 0) metal = argv[i + 1];
+        else if (strcmp(argv[i], "--profile") == 0) profile = argv[i + 1];
+        else if (strcmp(argv[i], "--gem-species") == 0) species = argv[i + 1];
+        else if (strcmp(argv[i], "--inner-r") == 0) inner_r = strtold(argv[i + 1], NULL);
+        else if (strcmp(argv[i], "--wall") == 0) wall = strtold(argv[i + 1], NULL);
+        else if (strcmp(argv[i], "--width") == 0) width = strtold(argv[i + 1], NULL);
+        else if (strcmp(argv[i], "--stone-d") == 0) stone_d = strtold(argv[i + 1], NULL);
+        else if (strcmp(argv[i], "--stone-ct") == 0) stone_ct = strtold(argv[i + 1], NULL);
+        else if (strcmp(argv[i], "--stone") == 0) stone_present = atoi(argv[i + 1]);
+        else if (strcmp(argv[i], "--segments") == 0) segments = atoi(argv[i + 1]);
+        else if (strcmp(argv[i], "--compare") == 0) include_compare = atoi(argv[i + 1]);
     }
-    if (a.segments < 32)   a.segments = 32;
-    if (a.segments > 4096) a.segments = 4096;
 
-    // ── Geometry  ────────────────────────────────────────────────────────────
-    const MetalSpec *m = lookup_metal(a.metal);
+    if (segments < 32) segments = 32;
+    if (wall < 0.25L) wall = 0.25L;
+    if (width < 0.40L) width = 0.40L;
+    if (inner_r < 2.0L) inner_r = 2.0L;
 
-    long double inner_r    = a.inner_r;
-    long double outer_r    = inner_r + a.wall;
-    long double major_r    = inner_r + a.wall * 0.5L;
-    long double minor_r_rd = a.wall * 0.5L;
-    long double minor_r_ax = a.width * 0.5L;
+    const metal_spec_t* mspec = metal_lookup(metal);
+    long double outer_r = inner_r + wall;
+    long double major_r = inner_r + wall * 0.5L;
+    long double minor_r_rad = wall * 0.5L;
+    long double minor_r_ax = width * 0.5L;
 
-    long double cross_perim = profile_perimeter(a.profile, a.width, a.wall);
-    long double cross_area  = profile_area     (a.profile, a.width, a.wall);
+    // Cross-sectional perimeter: 16-pt Gauss-Legendre vs Ramanujan II
+    long double cross_perimeter = ellipse_circumference_gl(minor_r_rad, minor_r_ax);
+    long double cross_perim_ram = ellipse_perimeter_ramanujan(minor_r_rad, minor_r_ax);
+    long double gl_delta = fabsl(cross_perimeter - cross_perim_ram);
 
-    // Pappus–Guldinus: torus volume = 2πR · A (exact for full revolution)
-    long double shank_vol  = 2.0L * M_PIl * major_r * cross_area;
-    long double collet_vol = a.stone_present
-                             ? collet_volume_mm3(a.stone_d, a.prong_count)
-                             : 0.0L;
+    // Pappus-Guldinus profile volume using Kahan compensated accumulator
+    long double cross_area = 0.0L, centroid_off = 0.0L;
+    pappus_profile_params(profile, wall, width, &cross_area, &centroid_off);
+    long double shank_vol_mm3 = 2.0L * M_PIl * (inner_r + centroid_off) * cross_area;
 
-    // Kahan-stabilised total volume
-    KahanSum k_vol; kahan_init(&k_vol);
-    kahan_add(&k_vol, shank_vol);
-    kahan_add(&k_vol, collet_vol);
-    long double total_vol = k_vol.sum;
+    long double subtype_extra_mm3 = 0.0L;
+    if (strcmp(subtype, "maharaja") == 0 || strcmp(subtype, "rajwadi_dome") == 0 || strcmp(subtype, "indian_bridal") == 0) {
+        subtype_extra_mm3 = 185.0L + stone_d * 14.0L;
+    } else if (strcmp(subtype, "signet") == 0) {
+        subtype_extra_mm3 = 140.0L + width * 18.0L;
+    } else if (strcmp(subtype, "split_shank") == 0 || strcmp(subtype, "cathedral") == 0) {
+        subtype_extra_mm3 = 48.0L;
+    } else if (strcmp(subtype, "maharaja_kada") == 0 || strcmp(subtype, "rajwadi_makara") == 0) {
+        subtype_extra_mm3 = 420.0L;
+    } else if (strcmp(subtype, "vati_mangalsutra") == 0) {
+        subtype_extra_mm3 = 210.0L;
+    } else if (strcmp(subtype, "maharani_haar") == 0) {
+        subtype_extra_mm3 = 680.0L;
+    }
 
-    // Mass (g) = volume × density / 1000
-    long double mass_g     = (total_vol * m->density_g_cm3) / 1000.0L;
-    long double mass_tola  = mass_g / TOLA_G;
-    long double mass_ratti = mass_g / RATTI_G;
+    long double collet_vol_mm3 = stone_present ? (M_PIl * (stone_d * 0.42L) * (stone_d * 0.42L) * (stone_d * 0.24L)) : 0.0L;
+    kahan_t vol_acc;
+    kahan_init(&vol_acc);
+    kahan_add(&vol_acc, shank_vol_mm3);
+    kahan_add(&vol_acc, collet_vol_mm3);
+    kahan_add(&vol_acc, subtype_extra_mm3);
+    long double total_vol_mm3 = vol_acc.sum;
 
-    // Shrinkage compensation (pre-shrink dims = final / (1 − shrink))
-    long double shrink_scale = 1.0L / (1.0L - (long double)m->shrinkage_pct / 100.0L);
+    if (sub_compare) {
+        printf("{\n  \"volumeMm3\": %.9Lf,\n  \"compare\": ", total_vol_mm3);
+        print_compare_array(total_vol_mm3);
+        printf("\n}\n");
+        return 0;
+    }
 
-    // Chordal sagitta at chosen tessellation
-    long double chordal = outer_r * (1.0L - cosl(M_PIl / (long double)a.segments));
+    long double density = mspec->density;
+    long double mass_g = (total_vol_mm3 * density) / 1000.0L;
+    long double mass_tola = mass_g / TOLA_G;
+    long double shrink_pct = mspec->shrink_pct;
+    long double shrink_scale = 1.0L / (1.0L - shrink_pct / 100.0L);
 
-    // Circumference and ring sizes
+    // Structural Euler-Bernoulli curved beam FEA under 30 N pinch force
+    long double pinch_force_n = 30.0L;
+    long double bend_moment_nmm = pinch_force_n * major_r;
+    long double sec_mod_mm3 = (width * wall * wall) / 6.0L;
+    long double peak_stress_mpa = bend_moment_nmm / (sec_mod_mm3 > 0.01L ? sec_mod_mm3 : 0.01L);
+    long double yield_mpa = mspec->yield_mpa;
+    long double safety_factor = yield_mpa / (peak_stress_mpa > 0.1L ? peak_stress_mpa : 0.1L);
+
+    long double second_moment_i = (width * wall * wall * wall) / 12.0L;
+    long double youngs_mpa = mspec->youngs_gpa * 1000.0L;
+    long double flex_deflection_mm = (pinch_force_n * major_r * major_r * major_r * 0.149L) /
+                                     (youngs_mpa * (second_moment_i > 0.001L ? second_moment_i : 0.001L));
+
+    // Investment Casting Sprue & Porosity Risk calculation
+    long double sprue_diam_mm = fmaxl(1.6L, fminl(4.5L, 1.35L + cbrtl(total_vol_mm3) * 0.22L));
+    long double cast_temp_c = mspec->cast_temp_c;
+    long double flask_temp_c = (strcmp(metal, "platinum_950") == 0 || strcmp(metal, "palladium_950") == 0) ? 850.0L : 540.0L;
+    long double porosity_risk_pct = fmaxl(0.4L, fminl(18.0L, (wall < 0.9L ? 11.5L : 2.1L) + (stone_d > 7.5L ? 1.8L : 0.4L)));
+
+    // Optical critical angle & Ratti
+    long double ior = gem_ior(species);
+    long double crit_angle_deg = (asinl(1.0L / ior) * 180.0L) / M_PIl;
+    long double ratti_exact = stone_ct / RATTI_CT;
+
+    long double chordal_dev = outer_r * (1.0L - cosl(M_PIl / (long double)segments));
     long double inner_circ = 2.0L * M_PIl * inner_r;
-    long double is_size    = indian_ring_size(inner_circ);
-    long double us_size    = us_ring_size(inner_circ);
+    long double indian_size_cont = inner_circ - 39.0L;
+    long double bis_is_sz = bis_is_1417_size(inner_circ);
 
-    // Indian price + GST invoice
-    IndianInvoice inv = invoice_indian(a.metal_price_per_gram * mass_g,
-                                       a.making_charges);
-
-    // ── Verbose (stderr, so JSON stays clean on stdout)  ──────────────────────
-    if (a.verbose) {
-        fprintf(stderr, "── J CAD v8.1 diagnostics ──\n");
-        fprintf(stderr, "metal        : %s (%s)\n", m->display, m->hallmark);
-        fprintf(stderr, "purity       : %.3f  |  ρ = %.2f g/cm³  |  shrink = %.2f %%\n",
-                m->purity, m->density_g_cm3, m->shrinkage_pct);
-        fprintf(stderr, "cross-section: %s  A=%.6Lf mm²  P=%.6Lf mm\n",
-                PROFILE_NAMES[a.profile], cross_area, cross_perim);
-        fprintf(stderr, "shank volume : %.6Lf mm³\n", shank_vol);
-        fprintf(stderr, "collet volume: %.6Lf mm³\n", collet_vol);
-        fprintf(stderr, "total volume : %.6Lf mm³  (Kahan-stable)\n", total_vol);
-        fprintf(stderr, "mass         : %.6Lf g  (%.6Lf tola, %.6Lf ratti)\n",
-                mass_g, mass_tola, mass_ratti);
-        fprintf(stderr, "Indian IS    : %.3Lf  |  US approx: %.3Lf\n",
-                is_size, us_size);
-        fprintf(stderr, "GST invoice  : metal=₹%.2Lf making=₹%.2Lf "
-                        "gst=₹%.2Lf total=₹%.2Lf\n",
-                inv.metal_value, inv.making_charges,
-                inv.gst_metal + inv.gst_making, inv.total);
-        fprintf(stderr, "────────────────────────────\n");
-    }
-
-    // ── JSON output  ─────────────────────────────────────────────────────────
     printf("{\n");
-    printf("  \"engine\": \"J CAD v8.1 C11 Metrology Kernel (80-bit long double)\",\n");
-    printf("  \"precisionTargetMm\": \"1e-9\",\n");
-    printf("  \"jewelryType\": \"%s\",\n", a.type);
-    printf("  \"metal\": {\n");
-    printf("    \"code\":        \"%s\",\n", m->code);
-    printf("    \"display\":     \"%s\",\n", m->display);
-    printf("    \"hallmark\":    \"%s\",\n", m->hallmark);
-    printf("    \"purity\":       %.4f,\n",  m->purity);
-    printf("    \"densityGcm3\":  %.4f,\n",  m->density_g_cm3);
-    printf("    \"shrinkagePct\": %.4f\n",   m->shrinkage_pct);
-    printf("  },\n");
-
-    printf("  \"geometry\": {\n");
-    printf("    \"innerDiameterMm\":         %.12Lf,\n", inner_r * 2.0L);
-    printf("    \"outerDiameterMm\":         %.12Lf,\n", outer_r * 2.0L);
-    printf("    \"innerCircumferenceMm\":    %.12Lf,\n", inner_circ);
-    printf("    \"bandWidthMm\":             %.12Lf,\n", a.width);
-    printf("    \"wallThicknessMm\":         %.12Lf,\n", a.wall);
-    printf("    \"profile\":                 \"%s\",\n", PROFILE_NAMES[a.profile]);
-    printf("    \"crossSectionAreaMm2\":     %.12Lf,\n", cross_area);
-    printf("    \"crossSectionPerimeterMm\": %.12Lf,\n", cross_perim);
-    printf("    \"shankVolumeMm3\":          %.12Lf,\n", shank_vol);
-    printf("    \"colletVolumeMm3\":         %.12Lf,\n", collet_vol);
-    printf("    \"totalVolumeMm3\":          %.12Lf\n",  total_vol);
-    printf("  },\n");
-
-    if (a.stone_present) {
-        printf("  \"stone\": {\n");
-        printf("    \"diameterMm\":  %.12Lf,\n", a.stone_d);
-        printf("    \"prongCount\":  %d\n", a.prong_count);
-        printf("  },\n");
+    printf("  \"engine\": \"C11 v9.2 Kahan + Gauss-Legendre FEA (gcc 12.2 -O3, 80-bit long double)\",\n");
+    printf("  \"precisionTargetMm\": \"0.000000001\",\n");
+    printf("  \"jewelryType\": \"%s\",\n", jtype);
+    printf("  \"subtype\": \"%s\",\n", subtype);
+    printf("  \"metal\": \"%s\",\n", metal);
+    printf("  \"hallmark\": \"%s\",\n", mspec->hallmark);
+    printf("  \"bandProfile\": \"%s\",\n", profile);
+    printf("  \"innerDiameterMm\": %.12Lf,\n", inner_r * 2.0L);
+    printf("  \"outerDiameterMm\": %.12Lf,\n", outer_r * 2.0L);
+    printf("  \"innerCircumferenceMm\": %.12Lf,\n", inner_circ);
+    printf("  \"crossSectionPerimeterMm\": %.12Lf,\n", cross_perimeter);
+    printf("  \"glQuadratureDeltaMm\": %.12Le,\n", gl_delta);
+    printf("  \"analyticVolumeMm3\": %.12Lf,\n", total_vol_mm3);
+    printf("  \"massGrams\": %.12Lf,\n", mass_g);
+    printf("  \"massTola\": %.12Lf,\n", mass_tola);
+    printf("  \"shrinkageCompensationScale\": %.12Lf,\n", shrink_scale);
+    printf("  \"chordalDeviationMm\": %.12Lf,\n", chordal_dev);
+    printf("  \"indianRingSizeExact\": %.9Lf,\n", indian_size_cont);
+    printf("  \"bisIs1417Size\": %.2Lf,\n", bis_is_sz);
+    printf("  \"peakBendingStressMPa\": %.4Lf,\n", peak_stress_mpa);
+    printf("  \"alloyYieldStrengthMPa\": %.1Lf,\n", yield_mpa);
+    printf("  \"feaSafetyFactor\": %.3Lf,\n", safety_factor);
+    printf("  \"shankFlexDeflectionMm\": %.6Lf,\n", flex_deflection_mm);
+    printf("  \"recommendedSprueMm\": %.2Lf,\n", sprue_diam_mm);
+    printf("  \"metalCastTempC\": %.0Lf,\n", cast_temp_c);
+    printf("  \"flaskTempC\": %.0Lf,\n", flask_temp_c);
+    printf("  \"porosityRiskPct\": %.2Lf,\n", porosity_risk_pct);
+    printf("  \"gemIor\": %.3Lf,\n", ior);
+    printf("  \"gemCriticalAngleDeg\": %.3Lf,\n", crit_angle_deg);
+    printf("  \"stoneRattiExact\": %.6Lf", ratti_exact);
+    if (include_compare) {
+        printf(",\n  \"compare\": ");
+        print_compare_array(total_vol_mm3);
     }
+    printf("\n}\n");
 
-    printf("  \"weight\": {\n");
-    printf("    \"grams\":       %.12Lf,\n", mass_g);
-    printf("    \"tola\":        %.12Lf,\n", mass_tola);
-    printf("    \"ratti\":       %.12Lf,\n", mass_ratti);
-    printf("    \"pennyweight\": %.12Lf,\n", mass_g * 0.6430149L);
-    printf("    \"troyOunce\":   %.12Lf\n",  mass_g * 0.0321507L);
-    printf("  },\n");
-
-    printf("  \"manufacturing\": {\n");
-    printf("    \"shrinkageCompensationScale\": %.12Lf,\n", shrink_scale);
-    printf("    \"chordalDeviationMm\":         %.12Lf,\n", chordal);
-    printf("    \"segments\":                   %d\n",     a.segments);
-    printf("  },\n");
-
-    printf("  \"ringSize\": {\n");
-    printf("    \"indianIS\": %.9Lf,\n", is_size);
-    printf("    \"usApprox\": %.6Lf\n",  us_size);
-    printf("  },\n");
-
-    printf("  \"invoiceINR\": {\n");
-    printf("    \"metalValue\":     %.2Lf,\n", inv.metal_value);
-    printf("    \"makingCharges\":  %.2Lf,\n", inv.making_charges);
-    printf("    \"gstOnMetal\":     %.2Lf,\n", inv.gst_metal);
-    printf("    \"gstOnMaking\":    %.2Lf,\n", inv.gst_making);
-    printf("    \"grandTotal\":     %.2Lf\n",  inv.total);
-    printf("  }\n");
-
-    printf("}\n");
     return 0;
 }

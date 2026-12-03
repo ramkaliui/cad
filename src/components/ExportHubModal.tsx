@@ -14,7 +14,10 @@ import {
   JewelryParams,
 } from '../data/jewelryRegistry';
 import { EngineeringReport } from '../engine/refinementEngine';
-import { exportFormat } from '../engine/exporters';
+import {
+  exportCompressedMeshArchive,
+  exportFormat,
+} from '../engine/exporters';
 import {
   buildCSharpRhinoSource,
   buildJavaPrecisionSource,
@@ -60,6 +63,7 @@ export function ExportHubModal({
 }: ExportHubModalProps) {
   const [busyFormat, setBusyFormat] = useState<string | null>(null);
   const [lastExported, setLastExported] = useState<string>('');
+  const [applyShrinkage, setApplyShrinkage] = useState<boolean>(false);
 
   if (!isOpen) return null;
 
@@ -80,17 +84,68 @@ export function ExportHubModal({
   const handleCppNativeStl = async () => {
     setBusyFormat('cpp_stl');
     try {
+      const scale = applyShrinkage ? report.shrinkageScaledFactor : 1.0;
       const res = await generateNativeCadFromCpp(params, {
         mode: 'parametric',
         safeGuard: true,
+        shrinkageScale: scale,
+        compress: true,
+        weldMm: 0.005,
+        includeGlb: true,
       });
+      const suffix = applyShrinkage ? '_wax_prescaled' : '';
       triggerBinaryDownload(
         res.stlBytes,
-        `jcad_cpp_native_${params.jewelry_type}_${params.metal}.stl`,
+        `jcad_cpp_native_${params.jewelry_type}_${params.metal}${suffix}.stl`,
         'application/octet-stream'
       );
       setLastExported(
-        `C++17 Native Binary STL downloaded (${res.metrics.triangles.toLocaleString()} tris in ${res.metrics.elapsedMs} ms)`
+        `C++17 Welded STL${applyShrinkage ? ` (${scale}× wax)` : ''} downloaded (${res.metrics.triangles.toLocaleString()} tris in ${res.metrics.elapsedMs} ms)`
+      );
+    } finally {
+      setBusyFormat(null);
+    }
+  };
+
+  const handleCppNativeGlb = async () => {
+    setBusyFormat('cpp_glb');
+    try {
+      const scale = applyShrinkage ? report.shrinkageScaledFactor : 1.0;
+      const res = await generateNativeCadFromCpp(params, {
+        mode: 'parametric',
+        safeGuard: true,
+        shrinkageScale: scale,
+        compress: true,
+        weldMm: 0.005,
+        includeGlb: true,
+      });
+      if (res.glbBytes && res.glbBytes.byteLength > 0) {
+        triggerBinaryDownload(
+          res.glbBytes,
+          `jcad_cpp_native_${params.jewelry_type}_${params.metal}.glb`,
+          'model/gltf-binary'
+        );
+        setLastExported(
+          `C++17 PBR Binary GLB downloaded (${(res.glbBytes.byteLength / 1024).toFixed(1)} KB)`
+        );
+      }
+    } finally {
+      setBusyFormat(null);
+    }
+  };
+
+  const handleCompressedArchive = async (fmt: 'stl_gz' | 'stl_zip') => {
+    const obj = getExportObject();
+    if (!obj) return;
+    setBusyFormat(fmt);
+    try {
+      const target = getHighPrecisionExportObject ? getHighPrecisionExportObject() : obj;
+      const res = await exportCompressedMeshArchive(fmt, target, params, {
+        weldToleranceMm: 0.005,
+        targetRatio: 1.0,
+      });
+      setLastExported(
+        `${fmt === 'stl_gz' ? 'Compressed .stl.gz' : 'Compressed .stl.zip'} downloaded (${res.stats.archiveSavingsPct}% smaller · ${res.stats.finalTris.toLocaleString()} tris)`
       );
     } finally {
       setBusyFormat(null);
@@ -175,13 +230,26 @@ export function ExportHubModal({
 
         <div className="p-6 overflow-y-auto space-y-5">
           {/* Direct Native C11 / C++17 / C# / Java Polyglot Engine Exports */}
-          <div className="p-4 rounded-lg bg-[#14171D] border border-white/10 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-xs">
-              <Cpu className="w-4 h-4 text-[#E5C158] shrink-0" />
-              <div>
-                <div className="font-semibold text-zinc-100">Native Polyglot Kernels (C11, C++17, C# Rhino3dm, Java 21)</div>
-                <div className="text-zinc-400">Compile exact manifold STL in C++17, export C11 1e-9 mm audit, C# .3dm, or Java 21 BigDecimal</div>
+          <div className="p-4 rounded-lg bg-[#14171D] border border-white/10 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs">
+                <Cpu className="w-4 h-4 text-[#E5C158] shrink-0" />
+                <div>
+                  <div className="font-semibold text-zinc-100">Native Polyglot Kernels (C11, C++17, C# Rhino3dm, Java 21)</div>
+                  <div className="text-zinc-400">Compile exact manifold STL in C++17, export C11 1e-9 mm audit, C# .3dm, or Java 21 BigDecimal</div>
+                </div>
               </div>
+              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={applyShrinkage}
+                  onChange={(e) => setApplyShrinkage(e.target.checked)}
+                  className="accent-[#D4AF37]"
+                />
+                <span className="font-mono-nums">
+                  Pre-scale C++17 STL for casting shrinkage (+{report.shrinkageCompensationPct}% · {report.shrinkageScaledFactor}×)
+                </span>
+              </label>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -192,6 +260,33 @@ export function ExportHubModal({
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>{busyFormat === 'cpp_stl' ? 'Compiling...' : 'C++17 Binary STL'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyFormat !== null}
+                onClick={handleCppNativeGlb}
+                className="px-3 py-2 rounded-md bg-[#0B0D10] border border-white/15 hover:border-[#D4AF37] text-zinc-100 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#E5C158]" />
+                <span>{busyFormat === 'cpp_glb' ? 'Building...' : 'C++17 Binary GLB'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyFormat !== null}
+                onClick={() => handleCompressedArchive('stl_gz')}
+                className="px-3 py-2 rounded-md bg-[#0B0D10] border border-emerald-500/35 hover:border-emerald-400 text-emerald-300 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{busyFormat === 'stl_gz' ? 'Compressing...' : 'Compressed .stl.gz'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyFormat !== null}
+                onClick={() => handleCompressedArchive('stl_zip')}
+                className="px-3 py-2 rounded-md bg-[#0B0D10] border border-white/15 hover:border-[#D4AF37] text-zinc-100 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#E5C158]" />
+                <span>{busyFormat === 'stl_zip' ? 'Zipping...' : 'Compressed .stl.zip'}</span>
               </button>
               <button
                 type="button"

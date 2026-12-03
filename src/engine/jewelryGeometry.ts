@@ -207,6 +207,32 @@ export function createGemMaterial(
     roughness = 0.11;
     transmission = isSoftwareGl ? 0 : 0.74;
     opacity = isSoftwareGl ? 0.85 : 1.0;
+  } else if (species === 'moissanite') {
+    colorTint = 0xf0fbff;
+    ior = 2.65;
+    roughness = 0.02;
+    transmission = isSoftwareGl ? 0 : 0.94;
+    opacity = isSoftwareGl ? 0.80 : 1.0;
+  } else if (species === 'amethyst') {
+    colorTint = 0x7e22ce;
+    ior = 1.544;
+    transmission = isSoftwareGl ? 0 : 0.80;
+    opacity = isSoftwareGl ? 0.85 : 1.0;
+  } else if (species === 'topaz') {
+    colorTint = 0x0ea5e9;
+    ior = 1.62;
+    transmission = isSoftwareGl ? 0 : 0.84;
+    opacity = isSoftwareGl ? 0.85 : 1.0;
+  } else if (species === 'garnet') {
+    colorTint = 0x881337;
+    ior = 1.74;
+    transmission = isSoftwareGl ? 0 : 0.75;
+    opacity = isSoftwareGl ? 0.88 : 1.0;
+  } else if (species === 'peridot') {
+    colorTint = 0x65a30d;
+    ior = 1.67;
+    transmission = isSoftwareGl ? 0 : 0.82;
+    opacity = isSoftwareGl ? 0.85 : 1.0;
   }
 
   return new THREE.MeshPhysicalMaterial({
@@ -1287,6 +1313,51 @@ export function buildJewelryGroup(
       tagExplode(coinInst, 0, -9, 2);
       root.add(coinInst);
     }
+
+    // Articulated 4-Prong Tennis Bracelet Basket Collets
+    if (t === 'bracelet' && (params.subtype === 'tennis' || params.subtype === 'tennis_bracelet')) {
+      const colletCount = Math.max(16, Math.min(48, params.stone_count || 32));
+      const boxGeo = new THREE.BoxGeometry(2.6, 1.8, 2.6);
+      const boxInst = new THREE.InstancedMesh(boxGeo, metalMat, colletCount);
+      const gemGeo = createFacetedGemGeometry(params.stone_cut, 2.2, true);
+      const tGemInst = new THREE.InstancedMesh(gemGeo, gemMat, colletCount);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < colletCount; i++) {
+        const a = (i / colletCount) * Math.PI * 2;
+        const px = radius * Math.sin(a);
+        const pz = radius * 0.85 * Math.cos(a);
+        dummy.position.set(px, 0, pz);
+        dummy.rotation.set(0, a, 0);
+        dummy.updateMatrix();
+        boxInst.setMatrixAt(i, dummy.matrix);
+        dummy.position.set(px, 1.15, pz);
+        dummy.updateMatrix();
+        tGemInst.setMatrixAt(i, dummy.matrix);
+      }
+      boxInst.computeBoundingSphere();
+      tGemInst.computeBoundingSphere();
+      tagExplode(boxInst, 0, 2, 0);
+      tagExplode(tGemInst, 0, 6, 0);
+      root.add(boxInst, tGemInst);
+    }
+
+    // Silver/Gold Bridal Payal Ghungroo Chime Clusters
+    if (t === 'anklet' && params.subtype === 'payal_ghungroo') {
+      const bellCount = 24;
+      const bellGeo = new THREE.SphereGeometry(1.55, 10, 10);
+      const bellInst = new THREE.InstancedMesh(bellGeo, metalMat, bellCount);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < bellCount; i++) {
+        const a = (i / bellCount) * Math.PI * 2;
+        const radialOffset = i % 2 === 0 ? 3.2 : 2.1;
+        dummy.position.set((radius + radialOffset) * Math.sin(a), -1.8, (radius + radialOffset) * Math.cos(a));
+        dummy.updateMatrix();
+        bellInst.setMatrixAt(i, dummy.matrix);
+      }
+      bellInst.computeBoundingSphere();
+      tagExplode(bellInst, 0, -5, 0);
+      root.add(bellInst);
+    }
     return root;
   }
 
@@ -1364,6 +1435,27 @@ export function buildJewelryGroup(
       }
     }
 
+    if (t === 'pendant' && params.subtype === 'maang_tikka') {
+      // Forehead pearl fringe drops + upper hair-parting chain & hook
+      const pearlMat = new THREE.MeshPhysicalMaterial({ color: 0xfbf7ef, roughness: 0.16, clearcoat: 0.9 });
+      const pearlGeo = new THREE.SphereGeometry(1.15, 10, 10);
+      [-w * 0.32, 0, w * 0.32].forEach((px, idx) => {
+        const py = -h * 0.56 - (idx === 1 ? 2.4 : 1.0);
+        const drop = new THREE.Mesh(pearlGeo, pearlMat);
+        drop.position.set(px, py, 0);
+        tagExplode(drop, px * 0.2, -5, 0);
+        root.add(drop);
+      });
+      const chainPts = [
+        new THREE.Vector3(0, h / 2 + 2.5, 0),
+        new THREE.Vector3(0, h / 2 + 16, 2),
+        new THREE.Vector3(0, h / 2 + 32, 0),
+      ];
+      const upperChain = buildChainCurveGroup(chainPts, 1.05, 'box', metalMat, gemMat, 3, false, tessMult);
+      tagExplode(upperChain, 0, 10, 0);
+      root.add(upperChain);
+    }
+
     if (params.stone_present) {
       const setting = buildSettingAssembly(params, metalMat, gemMat, stoneDims.diameterMm, 0, tessMult);
       setting.rotation.x = Math.PI / 2;
@@ -1422,7 +1514,7 @@ export function buildJewelryGroup(
         }
         dropInst.computeBoundingSphere();
         ear.add(dropInst);
-      } else if (params.earring_style === 'jhumka' || params.subtype === 'jhumka') {
+      } else if (params.earring_style === 'jhumka' || params.subtype === 'jhumka' || params.subtype === 'kundan_jhumka' || params.subtype === 'nizam_jhumka') {
         const bellR = Math.max(5.5, params.drop_length_mm * 0.28);
         const bellH = Math.max(7.0, params.drop_length_mm * 0.36);
         const bellGeo = new THREE.SphereGeometry(bellR, Math.round(28 * tessMult), 16, 0, Math.PI * 2, 0, Math.PI * 0.55);
@@ -1431,6 +1523,15 @@ export function buildJewelryGroup(
         bell.position.y = -bellH * 0.95 - 2;
         tagExplode(bell, idx === 0 ? -3 : 3, -4, 0);
         ear.add(bell);
+
+        if (params.subtype === 'kundan_jhumka') {
+          const lotusGeo = new THREE.CylinderGeometry(bellR * 0.72, bellR * 0.52, 2.4, 8);
+          lotusGeo.rotateX(Math.PI / 2);
+          const lotus = new THREE.Mesh(lotusGeo, metalMat);
+          lotus.position.set(0, 0.5, 0);
+          tagExplode(lotus, idx === 0 ? -2 : 2, 3, 2);
+          ear.add(lotus);
+        }
 
         const rim = new THREE.Mesh(new THREE.TorusGeometry(bellR * 0.98, 0.52, 10, Math.round(32 * tessMult)), metalMat);
         rim.rotation.x = Math.PI / 2;

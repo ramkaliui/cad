@@ -51,6 +51,12 @@ export interface EngineeringReport {
   diamondPricePerCaratInr: number;
   diamondTotalPriceInr: number;
   totalEstimatedCostInr: number;
+  wastageInr: number;
+  makingChargesInr: number;
+  gstMetalInr: number;
+  gstMakingInr: number;
+  gstGrandTotalInr: number;
+  bisIs1417Size: number;
   totalPieceWeightGrams: number;
   clawWallMm: number;
   meshDeviationMm: number;
@@ -58,6 +64,34 @@ export interface EngineeringReport {
   castabilityPassed: boolean;
   diagnostics: ProblemDiagnostic[];
   iterations: RefinementIteration[];
+}
+
+export const GEM_SPECIFIC_GRAVITY: Record<string, number> = {
+  diamond_heera: 3.52,
+  moissanite: 3.22,
+  ruby_manikya: 4.0,
+  emerald_panna: 2.72,
+  sapphire_neelam: 4.0,
+  yellow_sapphire_pukhraj: 4.0,
+  polki_uncut: 3.52,
+  pearl_moti: 2.71,
+  amethyst: 2.65,
+  topaz: 3.53,
+  garnet: 4.15,
+  peridot: 3.34,
+};
+
+export function diameterToBisIs1417Size(diamMm: number): number {
+  const circ = Math.max(40, Math.min(72, Math.PI * diamMm));
+  return Math.max(1, Math.min(32, Math.round(circ - 39.0)));
+}
+
+function bandProfileVolumeFactor(profile: JewelryParams['band_profile']): number {
+  if (profile === 'flat') return 1.0;
+  if (profile === 'knife-edge') return 0.5;
+  if (profile === 'comfort-fit') return 0.96;
+  if (profile === 'D-shape') return 0.9;
+  return 0.85; // court
 }
 
 const INR_PER_BOURSE_UNIT = 85;
@@ -94,7 +128,8 @@ export function estimateVolumeMm3(p: JewelryParams): number {
     const id = getActiveRingDiameterMm(p);
     const circ = Math.PI * (id + wall);
     const arcMult = t === 'toe_ring' ? 0.86 : 1.0;
-    const shankVol = circ * p.band_width_mm * wall * 0.85 * arcMult;
+    const profMult = bandProfileVolumeFactor(p.band_profile);
+    const shankVol = circ * p.band_width_mm * wall * profMult * arcMult;
     const headVol = p.stone_present ? 42 + p.stone_carat * 22 : 18;
     return Math.max(45, shankVol + headVol);
   }
@@ -637,6 +672,13 @@ export function evaluateEngineering(p: JewelryParams): EngineeringReport {
       ? `IS ${p.indian_ring_size}`
       : `${activeInnerDiam.toFixed(2)} mm`;
 
+  const bisIs1417Size = diameterToBisIs1417Size(activeInnerDiam);
+  const wastageInr = Math.round(estimatedMetalCostInr * 0.10);
+  const makingChargesInr = Math.round(metalWeightGrams * 950);
+  const gstMetalInr = Math.round((estimatedMetalCostInr + wastageInr) * 0.03);
+  const gstMakingInr = Math.round(makingChargesInr * 0.05);
+  const gstGrandTotalInr = estimatedMetalCostInr + wastageInr + makingChargesInr + gstMetalInr + gstMakingInr + diamondTotalPriceInr;
+
   return {
     innerDiameterMm: Number(activeInnerDiam.toFixed(9)),
     outerDiameterMm: Number(outerDiameterMm.toFixed(9)),
@@ -663,6 +705,12 @@ export function evaluateEngineering(p: JewelryParams): EngineeringReport {
     diamondPricePerCaratInr,
     diamondTotalPriceInr,
     totalEstimatedCostInr: estimatedMetalCostInr + diamondTotalPriceInr,
+    wastageInr,
+    makingChargesInr,
+    gstMetalInr,
+    gstMakingInr,
+    gstGrandTotalInr,
+    bisIs1417Size,
     totalPieceWeightGrams: Number((metalWeightGrams + gemWeightGrams).toFixed(4)),
     clawWallMm,
     meshDeviationMm,

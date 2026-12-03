@@ -39,7 +39,7 @@ import { VisualModePanel } from './components/VisualModePanel';
 import { PhotoTraceModal } from './components/PhotoTraceModal';
 import { CatalogModal } from './components/CatalogModal';
 import { ExportHubModal } from './components/ExportHubModal';
-import { SpectralModal } from './components/SpectralModal';
+import { ResearchLabModal, ResearchTabId } from './components/ResearchLabModal';
 import { CadImportModal } from './components/CadImportModal';
 
 interface SavedDesign {
@@ -81,7 +81,8 @@ export default function App() {
   const [photoModalOpen, setPhotoModalOpen] = useState(false);
   const [cadRepairOpen, setCadRepairOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [spectralOpen, setSpectralOpen] = useState(false);
+  const [researchLabOpen, setResearchLabOpen] = useState(false);
+  const [researchTab, setResearchTab] = useState<ResearchTabId>('fea');
   const [statusNotice, setStatusNotice] = useState<string>('');
   const [zipExporting, setZipExporting] = useState(false);
   const [refiningPass, setRefiningPass] = useState<boolean>(false);
@@ -305,14 +306,17 @@ export default function App() {
             onClick={() => setCadRepairOpen(true)}
             className="hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
-            CAD Repair
+            Compress &amp; Repair
           </button>
           <button
             type="button"
-            onClick={() => setSpectralOpen(true)}
+            onClick={() => {
+              setResearchTab('fea');
+              setResearchLabOpen(true);
+            }}
             className="hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
-            Raman Check
+            Research Lab
           </button>
           <button
             type="button"
@@ -448,7 +452,17 @@ export default function App() {
                 onClick={() => setCadRepairOpen(true)}
                 className="px-2.5 py-1 text-xs bg-[#14171D] border border-white/10 rounded text-zinc-200"
               >
-                CAD Repair
+                Compress &amp; Repair
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setResearchTab('fea');
+                  setResearchLabOpen(true);
+                }}
+                className="px-2.5 py-1 text-xs bg-[#14171D] border border-white/10 rounded text-zinc-200"
+              >
+                Research Lab
               </button>
               <button
                 type="button"
@@ -787,6 +801,7 @@ export default function App() {
             metalWeightGrams={report.metalWeightGrams}
             stoneDiameterMm={report.stoneDiameterMm}
             castabilityPassed={report.castabilityPassed}
+            shrinkageScaledFactor={report.shrinkageScaledFactor}
             customPreview={customPreview}
             onExitCustomPreview={() => setCustomPreview(null)}
             onKernelAudit={(audit, buildMs) => setKernelAudit({ audit, buildMs })}
@@ -936,6 +951,10 @@ export default function App() {
                 <span className="text-zinc-400">Metal Bullion Cost</span>
                 <span className="text-zinc-100">₹{report.estimatedMetalCostInr.toLocaleString('en-IN')}</span>
               </div>
+              <div className="flex justify-between px-3 py-2">
+                <span className="text-zinc-400">Est. GST Invoice (3%+5%)</span>
+                <span className="text-zinc-200">₹{report.gstGrandTotalInr.toLocaleString('en-IN')}</span>
+              </div>
               <div className="flex justify-between px-3 py-2.5 bg-[#0B0D10] font-semibold">
                 <span className="text-zinc-200">Total BOM Valuation</span>
                 <span className="text-[#E5C158]">₹{report.totalEstimatedCostInr.toLocaleString('en-IN')} INR</span>
@@ -946,9 +965,21 @@ export default function App() {
           {/* Live Mesh & Polyglot Kernel Stack */}
           {kernelAudit && (
             <section className="space-y-2 pt-4 border-t border-white/10">
-              <h2 className="font-sans text-xs font-semibold text-zinc-200">
-                Polyglot CAD Kernel Stack (C / C++ / Rust / C# / Java / Go)
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-sans text-xs font-semibold text-zinc-200">
+                  Polyglot CAD Stack (C / C++ / Py / Rust / C# / Java)
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResearchTab('fea');
+                    setResearchLabOpen(true);
+                  }}
+                  className="text-[11px] text-[#E5C158] hover:underline whitespace-nowrap"
+                >
+                  Open Lab
+                </button>
+              </div>
               <div className="rounded-lg bg-[#14171D] border border-white/10 divide-y divide-white/5 text-xs font-mono-nums">
                 <div className="flex justify-between px-3 py-1.5">
                   <span className="text-zinc-400">Rebuild Latency</span>
@@ -969,12 +1000,22 @@ export default function App() {
                   </span>
                 </div>
                 {c11Audit && (
-                  <div className="flex justify-between px-3 py-1.5">
-                    <span className="text-zinc-400">C11 1e-9 Datum</span>
-                    <span className="text-emerald-400">
-                      {Number(c11Audit.innerDiameterMm).toFixed(9)} mm
-                    </span>
-                  </div>
+                  <>
+                    <div className="flex justify-between px-3 py-1.5">
+                      <span className="text-zinc-400">C11 1e-9 Datum</span>
+                      <span className="text-emerald-400">
+                        {Number(c11Audit.innerDiameterMm).toFixed(9)} mm
+                      </span>
+                    </div>
+                    {c11Audit.feaSafetyFactor !== undefined && (
+                      <div className="flex justify-between px-3 py-1.5">
+                        <span className="text-zinc-400">FEA Safety · Sprue Ø</span>
+                        <span className={c11Audit.feaSafetyFactor >= 1.5 ? 'text-emerald-400' : 'text-amber-400'}>
+                          {c11Audit.feaSafetyFactor.toFixed(2)}× · {c11Audit.recommendedSprueMm?.toFixed(2)} mm
+                        </span>
+                      </div>
+                    )}
+                  </>
                 )}
                 <div className="flex justify-between px-3 py-1.5">
                   <span className="text-zinc-400">WebAssembly VM</span>
@@ -1081,9 +1122,10 @@ export default function App() {
         onClose={() => setCadRepairOpen(false)}
         params={params}
         report={report}
+        getViewportObject={() => viewportRef.current?.getExportGroup() ?? null}
         onSendToViewport={(group, label) => {
           setCustomPreview({ group, label });
-          setStatusNotice(`Inspecting uploaded CAD mesh: ${label}`);
+          setStatusNotice(`Inspecting CAD mesh: ${label}`);
         }}
       />
 
@@ -1098,9 +1140,15 @@ export default function App() {
         }
       />
 
-      <SpectralModal
-        isOpen={spectralOpen}
-        onClose={() => setSpectralOpen(false)}
+      <ResearchLabModal
+        isOpen={researchLabOpen}
+        onClose={() => setResearchLabOpen(false)}
+        params={params}
+        report={report}
+        initialTab={researchTab}
+        onSelectMetal={(metal) => {
+          updateParams({ metal }, `Switched alloy to ${METALS[metal].label}`, true);
+        }}
       />
     </div>
   );

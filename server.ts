@@ -2,7 +2,8 @@ import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { execFile } from 'child_process';
+import zlib from 'zlib';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -41,8 +42,8 @@ const JEWELRY_TYPES = [
 ];
 
 const METALS = [
-  '22k_indian_916', '18k_yellow_gold', '18k_white_gold', '14k_yellow_gold',
-  '14k_rose_gold', 'platinum_950', 'sterling_silver', 'palladium_950', '24k_pure_gold',
+  '22k_indian_916', '24k_pure_gold', '18k_yellow_gold', '18k_white_gold', '18k_rose_gold',
+  '14k_yellow_gold', '14k_rose_gold', '9k_yellow_gold', 'platinum_950', 'palladium_950', 'sterling_silver',
 ];
 
 const STONE_CUTS = [
@@ -56,12 +57,17 @@ const SETTINGS = [
 
 const GEM_SPECIES = [
   'diamond_heera',
+  'moissanite',
   'ruby_manikya',
   'emerald_panna',
   'sapphire_neelam',
   'yellow_sapphire_pukhraj',
   'polki_uncut',
   'pearl_moti',
+  'amethyst',
+  'topaz',
+  'garnet',
+  'peridot',
 ];
 
 async function startServer() {
@@ -352,39 +358,210 @@ async function startServer() {
     });
   });
 
+  function needsRebuild(srcPath: string, binPath: string): boolean {
+    if (!fs.existsSync(srcPath)) return false;
+    if (!fs.existsSync(binPath)) return true;
+    return fs.statSync(srcPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+  }
+
   async function ensureKernels() {
     const binDir = path.resolve(__dirname, 'engines', 'bin');
     const cppBin = path.join(binDir, 'jcad_cpp_kernel');
     const cppSrc = path.resolve(__dirname, 'engines', 'cpp', 'jcad_kernel.cpp');
     const cBin = path.join(binDir, 'jcad_c_kernel');
     const cSrc = path.resolve(__dirname, 'engines', 'c', 'jcad_c_metrology.c');
+    const pyScript = path.resolve(__dirname, 'engines', 'python', 'jcad_research_engine.py');
 
     fs.mkdirSync(binDir, { recursive: true });
-    if (!fs.existsSync(cppBin)) {
-      await execFileAsync('g++', ['-O3', '-std=c++17', cppSrc, '-o', cppBin, '-lm']);
+    if (needsRebuild(cppSrc, cppBin)) {
+      await execFileAsync('g++', ['-O3', '-std=c++17', '-Wall', '-Wextra', cppSrc, '-o', cppBin, '-lm']);
     }
-    if (!fs.existsSync(cBin) && fs.existsSync(cSrc)) {
-      await execFileAsync('gcc', ['-O3', '-std=c11', cSrc, '-o', cBin, '-lm']);
+    if (needsRebuild(cSrc, cBin)) {
+      await execFileAsync('gcc', ['-O3', '-std=c11', '-pthread', '-Wall', '-Wextra', cSrc, '-o', cBin, '-lm']);
     }
-    return { cppBin, cBin };
+    return { cppBin, cBin, pyScript };
+  }
+
+  function compressBinaryStlNode(
+    stlBuf: Buffer,
+    weldToleranceMm: number,
+    keepRatio: number
+  ): {
+    compressedStl: Buffer;
+    gzipStl: Buffer;
+    origTris: number;
+    finalTris: number;
+    origBytes: number;
+    compressedStlBytes: number;
+    gzipBytes: number;
+    meshReductionPct: number;
+    archiveSavingsPct: number;
+  } {
+    const isAscii = stlBuf.slice(0, 5).toString('utf8').toLowerCase() === 'solid' && stlBuf.length > 84 &&
+      stlBuf.readUInt32LE(80) * 50 + 84 !== stlBuf.length;
+
+    const verts: number[] = [];
+    if (isAscii) {
+      const txt = stlBuf.toString('utf8');
+      const vRe = /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
+      let m: RegExpExecArray | null;
+      while ((m = vRe.exec(txt)) !== null) {
+        verts.push(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
+      }
+    } else if (stlBuf.length >= 84) {
+      const triCount = stlBuf.readUInt32LE(80);
+      const maxTris = Math.min(triCount, Math.floor((stlBuf.length - 84) / 50));
+      for (let i = 0; i < maxTris; i++) {
+        const off = 84 + i * 50 + 12;
+        for (let k = 0; k < 9; k++) {
+          verts.push(stlBuf.readFloatLE(off + k * 4));
+        }
+      }
+    }
+
+    const origTris = Math.floor(verts.length / 9);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < verts.length; i += 3) {
+      const x = verts[i], y = verts[i + 1], z = verts[i + 2];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
+    const diag = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 1;
+    const ratio = Math.max(0.15, Math.min(1.0, keepRatio || 1.0));
+    const effCell =
+      ratio < 0.999
+        ? Math.max(weldToleranceMm, diag * (1.0 - ratio) * 0.018)
+        : Math.max(0.0005, weldToleranceMm);
+    const invCell = 1 / effCell;
+
+    const bucketMap = new Map<string, { sx: number; sy: number; sz: number; n: number }>();
+    const vBucketKeys: string[] = new Array(Math.floor(verts.length / 3));
+    for (let v = 0; v < Math.floor(verts.length / 3); v++) {
+      const x = verts[v * 3], y = verts[v * 3 + 1], z = verts[v * 3 + 2];
+      const key = `${Math.round(x * invCell)},${Math.round(y * invCell)},${Math.round(z * invCell)}`;
+      vBucketKeys[v] = key;
+      const existing = bucketMap.get(key);
+      if (existing) {
+        existing.sx += x;
+        existing.sy += y;
+        existing.sz += z;
+        existing.n++;
+      } else {
+        bucketMap.set(key, { sx: x, sy: y, sz: z, n: 1 });
+      }
+    }
+
+    const outTris: number[] = [];
+    const seenTris = new Set<string>();
+    for (let t = 0; t < origTris; t++) {
+      const k0 = vBucketKeys[t * 3];
+      const k1 = vBucketKeys[t * 3 + 1];
+      const k2 = vBucketKeys[t * 3 + 2];
+      if (k0 === k1 || k1 === k2 || k0 === k2) continue;
+      const sorted = [k0, k1, k2].sort().join('|');
+      if (seenTris.has(sorted)) continue;
+      seenTris.add(sorted);
+
+      const c0 = bucketMap.get(k0)!;
+      const c1 = bucketMap.get(k1)!;
+      const c2 = bucketMap.get(k2)!;
+      const x0 = c0.sx / c0.n, y0 = c0.sy / c0.n, z0 = c0.sz / c0.n;
+      const x1 = c1.sx / c1.n, y1 = c1.sy / c1.n, z1 = c1.sz / c1.n;
+      const x2 = c2.sx / c2.n, y2 = c2.sy / c2.n, z2 = c2.sz / c2.n;
+
+      const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+      const vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      const nLen = Math.hypot(nx, ny, nz);
+      if (nLen < 1e-11) continue;
+
+      outTris.push(nx / nLen, ny / nLen, nz / nLen, x0, y0, z0, x1, y1, z1, x2, y2, z2);
+    }
+
+    const finalTris = Math.floor(outTris.length / 12);
+    const outBuf = Buffer.alloc(84 + finalTris * 50);
+    outBuf.write('J CAD v9.2 Server-Compressed Binary STL', 0, 'ascii');
+    outBuf.writeUInt32LE(finalTris, 80);
+    for (let t = 0; t < finalTris; t++) {
+      const base = 84 + t * 50;
+      const src = t * 12;
+      for (let k = 0; k < 12; k++) {
+        outBuf.writeFloatLE(outTris[src + k], base + k * 4);
+      }
+      outBuf.writeUInt16LE(0, base + 48);
+    }
+
+    const gzipStl = zlib.gzipSync(outBuf, { level: 9 });
+    const meshReductionPct = origTris > 0 ? Number((((origTris - finalTris) / origTris) * 100).toFixed(2)) : 0;
+    const archiveSavingsPct = stlBuf.length > 0 ? Number((((stlBuf.length - gzipStl.length) / stlBuf.length) * 100).toFixed(2)) : 0;
+    return {
+      compressedStl: outBuf,
+      gzipStl,
+      origTris,
+      finalTris,
+      origBytes: stlBuf.length,
+      compressedStlBytes: outBuf.length,
+      gzipBytes: gzipStl.length,
+      meshReductionPct,
+      archiveSavingsPct,
+    };
+  }
+
+  function runPythonResearch(payload: Record<string, unknown>, pyScript: string): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const child = spawn('python3', [pyScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      child.on('error', (err) => reject(err));
+      child.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(stderr || `Python research engine exited with code ${code}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout.trim()));
+        } catch (err) {
+          reject(err);
+        }
+      });
+      child.stdin.write(JSON.stringify(payload));
+      child.stdin.end();
+    });
   }
 
   app.get('/api/engines/status', (_req, res) => {
     const cppBin = path.resolve(__dirname, 'engines', 'bin', 'jcad_cpp_kernel');
     const cBin = path.resolve(__dirname, 'engines', 'bin', 'jcad_c_kernel');
+    const pyScript = path.resolve(__dirname, 'engines', 'python', 'jcad_research_engine.py');
     res.json({
       engines: [
         {
           id: 'c11',
-          name: 'C11 Sub-Nanometer Metrology (long double)',
-          runtime: fs.existsSync(cBin) ? 'Compiled Native Binary (gcc 12.2 -O3, 1e-9 mm)' : 'Source Ready',
+          name: 'C11 Metrology & Euler-Bernoulli FEA (long double)',
+          runtime: fs.existsSync(cBin) ? 'Compiled Native Binary (gcc -O3, 1e-9 mm)' : 'Source Ready',
           active: fs.existsSync(cBin),
         },
         {
           id: 'cpp17',
-          name: 'C++17 B-Rep, 58-Facet & Relief Kernel',
-          runtime: fs.existsSync(cppBin) ? 'Compiled Native Binary (g++ 12.2 -O3)' : 'Source Ready',
+          name: 'C++17 B-Rep, Halo/Navratna & Relief Kernel',
+          runtime: fs.existsSync(cppBin) ? 'Compiled Native Binary (g++ -O3)' : 'Source Ready',
           active: fs.existsSync(cppBin),
+        },
+        {
+          id: 'python3',
+          name: 'Python 3.11 Metallurgy & Tolkowsky Optics',
+          runtime: fs.existsSync(pyScript) ? 'Python 3.11 Research Kernel (Active)' : 'Not Found',
+          active: fs.existsSync(pyScript),
         },
         {
           id: 'rust_wasm',
@@ -414,16 +591,189 @@ async function startServer() {
     });
   });
 
+  app.get('/api/cad/c-self-test', async (_req, res) => {
+    try {
+      const { cBin } = await ensureKernels();
+      if (!fs.existsSync(cBin)) {
+        res.status(503).json({ error: 'C11 metrology binary not built.' });
+        return;
+      }
+      const t0 = performance.now();
+      const { stdout } = await execFileAsync(cBin, ['self-test', '--json'], { maxBuffer: 2 * 1024 * 1024 });
+      const elapsedMs = Number((performance.now() - t0).toFixed(3));
+      const parsed = JSON.parse(stdout.trim());
+      res.json({ ...parsed, elapsedMs });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'C11 self-test failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/cad/compress', async (req, res) => {
+    const tmpFiles: string[] = [];
+    try {
+      const body = req.body as {
+        stlBase64?: string;
+        weldToleranceMm?: number;
+        keepRatio?: number;
+        parametric?: {
+          mode?: 'parametric' | 'relief';
+          type?: string;
+          subtype?: string;
+          bandProfile?: string;
+          earringStyle?: string;
+          settingType?: string;
+          metal?: string;
+          innerR?: number;
+          wall?: number;
+          width?: number;
+          stonePresent?: boolean;
+          stoneD?: number;
+          pavAngle?: number;
+          crownAngle?: number;
+          prongs?: number;
+          segments?: number;
+          safeGuard?: boolean;
+          shrinkageScale?: number;
+          dropLen?: number;
+          chainCm?: number;
+          clipLen?: number;
+          lugW?: number;
+          openGap?: number;
+          faceSize?: number;
+          tiaraH?: number;
+          hairpinLen?: number;
+        };
+      };
+
+      const weldMm = Math.max(0.0005, Math.min(0.5, Number(body.weldToleranceMm) || 0.005));
+      const keepRatio = Math.max(0.15, Math.min(1.0, Number(body.keepRatio) || 1.0));
+      const t0 = performance.now();
+
+      if (body.stlBase64) {
+        const rawB64 = body.stlBase64.includes(',') ? body.stlBase64.split(',')[1] : body.stlBase64;
+        const stlBuf = Buffer.from(rawB64, 'base64');
+        const out = compressBinaryStlNode(stlBuf, weldMm, keepRatio);
+        const elapsedMs = Number((performance.now() - t0).toFixed(2));
+        res.json({
+          mode: 'stl_upload',
+          stlBase64: out.compressedStl.toString('base64'),
+          gzipBase64: out.gzipStl.toString('base64'),
+          stats: {
+            origTris: out.origTris,
+            finalTris: out.finalTris,
+            origBytes: out.origBytes,
+            compressedStlBytes: out.compressedStlBytes,
+            gzipBytes: out.gzipBytes,
+            meshReductionPct: out.meshReductionPct,
+            archiveSavingsPct: out.archiveSavingsPct,
+            elapsedMs,
+          },
+        });
+        return;
+      }
+
+      if (body.parametric) {
+        const p = body.parametric;
+        const { cppBin } = await ensureKernels();
+        const uid = `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const outStl = path.join(os.tmpdir(), `jcad_${uid}.stl`);
+        const outGlb = path.join(os.tmpdir(), `jcad_${uid}.glb`);
+        tmpFiles.push(outStl, outGlb);
+
+        const segs = Math.max(48, Math.min(720, Math.round(Number(p.segments) || 240)));
+        const args = [
+          '--mode', p.mode === 'relief' ? 'relief' : 'parametric',
+          '--type', String(p.type || 'ring'),
+          '--subtype', String(p.subtype || 'solitaire'),
+          '--metal', String(p.metal || '22k_indian_916'),
+          '--profile', String(p.bandProfile || 'comfort-fit'),
+          '--earring-style', String(p.earringStyle || 'stud'),
+          '--setting', String(p.settingType || 'prong'),
+          '--inner-r', String(Number(p.innerR) || 8.75352187),
+          '--wall', String(Number(p.wall) || 1.6),
+          '--width', String(Number(p.width) || 2.4),
+          '--stone', p.stonePresent === false ? '0' : '1',
+          '--stone-d', String(Number(p.stoneD) || 6.5),
+          '--pav-angle', String(Number(p.pavAngle) || 40.7),
+          '--crown-angle', String(Number(p.crownAngle) || 34.5),
+          '--prongs', String(Math.round(Number(p.prongs) || 4)),
+          '--segments', String(segs),
+          '--safe-guard', p.safeGuard === false ? '0' : '1',
+          '--shrinkage-scale', String(Number(p.shrinkageScale) || 1.0),
+          '--compress', '1',
+          '--weld-mm', String(weldMm),
+          '--drop-len', String(Number(p.dropLen) || 22),
+          '--chain-cm', String(Number(p.chainCm) || 45),
+          '--clip-len', String(Number(p.clipLen) || 52),
+          '--lug-w', String(Number(p.lugW) || 20),
+          '--open-gap', String(Number(p.openGap) || 25),
+          '--face-size', String(Number(p.faceSize) || 15),
+          '--tiara-h', String(Number(p.tiaraH) || 32),
+          '--hairpin-len', String(Number(p.hairpinLen) || 65),
+          '--out-stl', outStl,
+          '--out-glb', outGlb,
+        ];
+
+        const { stdout } = await execFileAsync(cppBin, args, { maxBuffer: 40 * 1024 * 1024 });
+        const metrics = JSON.parse(stdout.trim());
+        const stlBuf = fs.existsSync(outStl) ? fs.readFileSync(outStl) : Buffer.alloc(0);
+        const glbBuf = fs.existsSync(outGlb) ? fs.readFileSync(outGlb) : Buffer.alloc(0);
+        const gzipStl = zlib.gzipSync(stlBuf, { level: 9 });
+        const elapsedMs = Number((performance.now() - t0).toFixed(2));
+        const origTris = Number(metrics.origTriangles || metrics.triangles || 0);
+        const finalTris = Number(metrics.triangles || 0);
+
+        res.json({
+          mode: 'cpp_parametric',
+          metrics,
+          stlBase64: stlBuf.toString('base64'),
+          gzipBase64: gzipStl.toString('base64'),
+          glbBase64: glbBuf.toString('base64'),
+          stats: {
+            origTris,
+            finalTris,
+            origBytes: Number(metrics.origStlBytes || stlBuf.length),
+            compressedStlBytes: stlBuf.length,
+            gzipBytes: gzipStl.length,
+            glbBytes: glbBuf.length,
+            meshReductionPct: origTris > 0 ? Number((((origTris - finalTris) / origTris) * 100).toFixed(2)) : 0,
+            archiveSavingsPct: stlBuf.length > 0 ? Number((((stlBuf.length - gzipStl.length) / stlBuf.length) * 100).toFixed(2)) : 0,
+            elapsedMs,
+          },
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Provide either stlBase64 or parametric configuration.' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'CAD compression failed.';
+      res.status(500).json({ error: message });
+    } finally {
+      for (const f of tmpFiles) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // Ignore temp cleanup
+        }
+      }
+    }
+  });
+
   app.post('/api/cad/metrology-c', async (req, res) => {
     try {
       const body = req.body as {
         type?: string;
+        subtype?: string;
         metal?: string;
+        gemSpecies?: string;
+        bandProfile?: string;
         innerR?: number;
         wall?: number;
         width?: number;
         stonePresent?: boolean;
         stoneD?: number;
+        stoneCarat?: number;
         segments?: number;
       };
       const { cBin } = await ensureKernels();
@@ -433,12 +783,16 @@ async function startServer() {
       }
       const cArgs = [
         '--type', String(body.type || 'ring'),
+        '--subtype', String(body.subtype || 'solitaire'),
         '--metal', String(body.metal || '22k_indian_916'),
+        '--gem-species', String(body.gemSpecies || 'diamond_heera'),
+        '--profile', String(body.bandProfile || 'comfort-fit'),
         '--inner-r', String(Number(body.innerR) || 8.75352187),
         '--wall', String(Number(body.wall) || 1.6),
         '--width', String(Number(body.width) || 2.4),
         '--stone', body.stonePresent === false ? '0' : '1',
         '--stone-d', String(Number(body.stoneD) || 6.5),
+        '--stone-ct', String(Number(body.stoneCarat) || 1.0),
         '--segments', String(Math.round(Number(body.segments) || 360)),
       ];
       const t0 = performance.now();
@@ -448,6 +802,79 @@ async function startServer() {
       res.json({ ...cMetrics, elapsedMs });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'C11 metrology evaluation failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/cad/research-lab', async (req, res) => {
+    try {
+      const body = req.body as {
+        type?: string;
+        subtype?: string;
+        metal?: string;
+        gemSpecies?: string;
+        bandProfile?: string;
+        innerR?: number;
+        wall?: number;
+        width?: number;
+        stonePresent?: boolean;
+        stoneD?: number;
+        stoneCarat?: number;
+        segments?: number;
+        massGrams?: number;
+        volumeMm3?: number;
+        treePieces?: number;
+        pavAngle?: number;
+        crownAngle?: number;
+        flaskDiameterMm?: number;
+        flaskHeightMm?: number;
+        wastagePct?: number;
+        makingPerGramInr?: number;
+      };
+      const { cBin, pyScript } = await ensureKernels();
+      const cArgs = [
+        '--type', String(body.type || 'ring'),
+        '--subtype', String(body.subtype || 'solitaire'),
+        '--metal', String(body.metal || '22k_indian_916'),
+        '--gem-species', String(body.gemSpecies || 'diamond_heera'),
+        '--profile', String(body.bandProfile || 'comfort-fit'),
+        '--inner-r', String(Number(body.innerR) || 8.75352187),
+        '--wall', String(Number(body.wall) || 1.6),
+        '--width', String(Number(body.width) || 2.4),
+        '--stone', body.stonePresent === false ? '0' : '1',
+        '--stone-d', String(Number(body.stoneD) || 6.5),
+        '--stone-ct', String(Number(body.stoneCarat) || 1.0),
+        '--segments', String(Math.round(Number(body.segments) || 360)),
+      ];
+
+      const t0 = performance.now();
+      const [cOut, pythonResearch] = await Promise.all([
+        fs.existsSync(cBin) ? execFileAsync(cBin, cArgs, { maxBuffer: 4 * 1024 * 1024 }) : Promise.resolve({ stdout: '{}' }),
+        fs.existsSync(pyScript)
+          ? runPythonResearch(
+              {
+                metal: String(body.metal || '22k_indian_916'),
+                gemSpecies: String(body.gemSpecies || 'diamond_heera'),
+                massGrams: Number(body.massGrams) || 5.0,
+                volumeMm3: Number(body.volumeMm3) || 280.0,
+                treePieces: Number(body.treePieces) || 12,
+                pavAngle: Number(body.pavAngle) || 40.8,
+                crownAngle: Number(body.crownAngle) || 34.5,
+                flaskDiameterMm: Number(body.flaskDiameterMm) || 89.0,
+                flaskHeightMm: Number(body.flaskHeightMm) || 152.0,
+                wastagePct: body.wastagePct ?? 0.10,
+                makingPerGramInr: body.makingPerGramInr ?? 950.0,
+              },
+              pyScript
+            )
+          : Promise.resolve({}),
+      ]);
+
+      const c11Fea = JSON.parse(cOut.stdout.trim() || '{}');
+      const elapsedMs = Number((performance.now() - t0).toFixed(2));
+      res.json({ c11Fea, pythonResearch, elapsedMs });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Research Lab calculation failed.';
       res.status(500).json({ error: message });
     }
   });
@@ -463,16 +890,23 @@ async function startServer() {
         earringStyle?: string;
         settingType?: string;
         metal?: string;
+        gemSpecies?: string;
         innerR?: number;
         wall?: number;
         width?: number;
         stonePresent?: boolean;
         stoneD?: number;
+        stoneCarat?: number;
         pavAngle?: number;
         crownAngle?: number;
         prongs?: number;
         segments?: number;
         safeGuard?: boolean;
+        shrinkageScale?: number;
+        compress?: boolean;
+        weldMm?: number;
+        includeGlb?: boolean;
+        reliefDepthMm?: number;
         reliefRows?: number;
         reliefCols?: number;
         reliefGrid?: number[];
@@ -494,7 +928,8 @@ async function startServer() {
       const outStl = path.join(os.tmpdir(), `jcad_${uid}.stl`);
       const outStep = path.join(os.tmpdir(), `jcad_${uid}.step`);
       const outObj = path.join(os.tmpdir(), `jcad_${uid}.obj`);
-      tmpFiles.push(outStl, outStep, outObj);
+      const outGlb = path.join(os.tmpdir(), `jcad_${uid}.glb`);
+      tmpFiles.push(outStl, outStep, outObj, outGlb);
 
       const segs = Math.max(48, Math.min(720, Math.round(Number(body.segments) || 240)));
       const args = [
@@ -515,6 +950,10 @@ async function startServer() {
         '--prongs', String(Math.round(Number(body.prongs) || 4)),
         '--segments', String(segs),
         '--safe-guard', body.safeGuard === false ? '0' : '1',
+        '--shrinkage-scale', String(Number(body.shrinkageScale) || 1.0),
+        '--compress', body.compress ? '1' : '0',
+        '--weld-mm', String(Number(body.weldMm) || 0.005),
+        '--relief-depth', String(Number(body.reliefDepthMm) || 2.4),
         '--relief-w', String(Number(body.reliefW) || 22),
         '--relief-h', String(Number(body.reliefH) || 22),
         '--drop-len', String(Number(body.dropLen) || 22),
@@ -529,6 +968,9 @@ async function startServer() {
         '--out-step', outStep,
         '--out-obj', outObj,
       ];
+      if (body.includeGlb !== false) {
+        args.push('--out-glb', outGlb);
+      }
 
       if (body.mode === 'relief' && Array.isArray(body.reliefGrid) && body.reliefRows && body.reliefCols) {
         const reliefPath = path.join(os.tmpdir(), `jcad_relief_${uid}.txt`);
@@ -540,12 +982,16 @@ async function startServer() {
 
       const cArgs = [
         '--type', String(body.type || 'ring'),
+        '--subtype', String(body.subtype || 'classic'),
         '--metal', String(body.metal || '22k_indian_916'),
+        '--gem-species', String(body.gemSpecies || 'diamond_heera'),
+        '--profile', String(body.bandProfile || 'comfort-fit'),
         '--inner-r', String(Number(body.innerR) || 8.75352187),
         '--wall', String(Number(body.wall) || 1.6),
         '--width', String(Number(body.width) || 2.4),
         '--stone', body.stonePresent === false ? '0' : '1',
         '--stone-d', String(Number(body.stoneD) || 6.5),
+        '--stone-ct', String(Number(body.stoneCarat) || 1.0),
         '--segments', String(segs),
       ];
 
@@ -561,6 +1007,7 @@ async function startServer() {
       const stlBase64 = fs.existsSync(outStl) ? fs.readFileSync(outStl).toString('base64') : '';
       const stepText = fs.existsSync(outStep) ? fs.readFileSync(outStep, 'utf8') : '';
       const objText = fs.existsSync(outObj) ? fs.readFileSync(outObj, 'utf8') : '';
+      const glbBase64 = fs.existsSync(outGlb) ? fs.readFileSync(outGlb).toString('base64') : '';
 
       res.json({
         metrics,
@@ -568,6 +1015,7 @@ async function startServer() {
         stlBase64,
         stepText,
         objText,
+        glbBase64,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Native C++ CAD generation failed.';
@@ -603,16 +1051,20 @@ async function startServer() {
         earringStyle?: string;
         settingType?: string;
         metal?: string;
+        gemSpecies?: string;
         innerR?: number;
         wall?: number;
         width?: number;
         stonePresent?: boolean;
         stoneD?: number;
+        stoneCarat?: number;
         pavAngle?: number;
         crownAngle?: number;
         prongs?: number;
         segments?: number;
         safeGuard?: boolean;
+        shrinkageScale?: number;
+        reliefDepthMm?: number;
         reliefRows?: number;
         reliefCols?: number;
         reliefGrid?: number[];
@@ -668,6 +1120,9 @@ async function startServer() {
       const outObj = path.join(os.tmpdir(), `jcad_stream_${uid}.obj`);
       tmpFiles.push(outStl, outStep, outObj);
 
+      const streamOutGlb = path.join(os.tmpdir(), `jcad_stream_${uid}.glb`);
+      tmpFiles.push(streamOutGlb);
+
       const segs = Math.max(48, Math.min(720, Math.round(Number(body.segments) || 240)));
       const args = [
         '--mode', body.mode === 'relief' ? 'relief' : 'parametric',
@@ -687,6 +1142,10 @@ async function startServer() {
         '--prongs', String(Math.round(Number(body.prongs) || 4)),
         '--segments', String(segs),
         '--safe-guard', body.safeGuard === false ? '0' : '1',
+        '--shrinkage-scale', String(Number(body.shrinkageScale) || 1.0),
+        '--compress', '1',
+        '--weld-mm', '0.005',
+        '--relief-depth', String(Number(body.reliefDepthMm) || 2.4),
         '--relief-w', String(Number(body.reliefW) || 22),
         '--relief-h', String(Number(body.reliefH) || 22),
         '--drop-len', String(Number(body.dropLen) || 22),
@@ -700,6 +1159,7 @@ async function startServer() {
         '--out-stl', outStl,
         '--out-step', outStep,
         '--out-obj', outObj,
+        '--out-glb', streamOutGlb,
       ];
 
       if (body.mode === 'relief' && Array.isArray(body.reliefGrid) && body.reliefRows && body.reliefCols) {
@@ -712,12 +1172,16 @@ async function startServer() {
 
       const cArgs = [
         '--type', String(body.type || 'ring'),
+        '--subtype', String(body.subtype || 'classic'),
         '--metal', String(body.metal || '22k_indian_916'),
+        '--gem-species', String(body.gemSpecies || 'diamond_heera'),
+        '--profile', String(body.bandProfile || 'comfort-fit'),
         '--inner-r', String(Number(body.innerR) || 8.75352187),
         '--wall', String(rawWall),
         '--width', String(Number(body.width) || 2.4),
         '--stone', body.stonePresent === false ? '0' : '1',
         '--stone-d', String(Number(body.stoneD) || 6.5),
+        '--stone-ct', String(Number(body.stoneCarat) || 1.0),
         '--segments', String(segs),
       ];
 
@@ -733,17 +1197,19 @@ async function startServer() {
       const stlBase64 = fs.existsSync(outStl) ? fs.readFileSync(outStl).toString('base64') : '';
       const stepText = fs.existsSync(outStep) ? fs.readFileSync(outStep, 'utf8') : '';
       const objText = fs.existsSync(outObj) ? fs.readFileSync(outObj, 'utf8') : '';
+      const glbBase64 = fs.existsSync(streamOutGlb) ? fs.readFileSync(streamOutGlb).toString('base64') : '';
 
       sendEvent({
         stage: 'complete',
         progress: 100,
         accuracyTierMm,
-        message: 'Watertight C++17 CAD + C11 1e-9 mm metrology complete.',
+        message: 'Watertight C++17 compressed CAD + C11 1e-9 mm metrology complete.',
         metrics,
         c11Metrology,
         stlBase64,
         stepText,
         objText,
+        glbBase64,
       });
       res.end();
     } catch (err) {

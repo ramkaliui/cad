@@ -1,7 +1,8 @@
-// J CAD v8.0 — Native C++17 Double-Precision B-Rep, 58-Facet Gem, Smooth Photo Relief & Indian Jewelry Kernel
-// Compile: g++ -O3 -std=c++17 engines/cpp/jcad_kernel.cpp -o engines/bin/jcad_cpp_kernel -lm
+// J CAD v9.2 — Native C++17 Double-Precision B-Rep, Spatial-Hash Compressor, Valid Binary GLB, 58-Facet Gem & Indian Jewelry Kernel
+// Compile: g++ -O3 -std=c++17 -Wall -Wextra engines/cpp/jcad_kernel.cpp -o engines/bin/jcad_cpp_kernel -lm
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace jcad {
@@ -39,6 +42,20 @@ struct Tri {
   Vec3 normal() const { return (b - a).cross(c - a).normalized(); }
 };
 
+struct QuantKey {
+  int64_t x, y, z;
+  bool operator==(const QuantKey& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+
+struct QuantHash {
+  size_t operator()(const QuantKey& k) const {
+    uint64_t h = static_cast<uint64_t>(k.x) * 73856093ULL;
+    h ^= static_cast<uint64_t>(k.y) * 19349663ULL;
+    h ^= static_cast<uint64_t>(k.z) * 83492791ULL;
+    return static_cast<size_t>(h);
+  }
+};
+
 struct MeshBuilder {
   std::vector<Tri> tris;
 
@@ -55,6 +72,79 @@ struct MeshBuilder {
     addTri(a, c, d);
   }
 
+  // Spatial-hash vertex welding & duplicate/sliver triangle compression
+  void compressMesh(double weldTolMm) {
+    if (tris.empty()) return;
+    double step = std::max(1e-5, weldTolMm);
+    double inv = 1.0 / step;
+
+    struct Bucket {
+      double sx = 0, sy = 0, sz = 0;
+      uint32_t count = 0;
+      uint32_t id = 0;
+    };
+
+    std::unordered_map<QuantKey, Bucket, QuantHash> map;
+    map.reserve(tris.size() * 2);
+    std::vector<Vec3> verts;
+    verts.reserve(tris.size());
+
+    auto assignVert = [&](const Vec3& p) -> uint32_t {
+      QuantKey key{
+          static_cast<int64_t>(std::llround(p.x * inv)),
+          static_cast<int64_t>(std::llround(p.y * inv)),
+          static_cast<int64_t>(std::llround(p.z * inv))};
+      auto it = map.find(key);
+      if (it == map.end()) {
+        uint32_t id = static_cast<uint32_t>(verts.size());
+        map.emplace(key, Bucket{p.x, p.y, p.z, 1, id});
+        verts.push_back(p);
+        return id;
+      }
+      Bucket& b = it->second;
+      b.sx += p.x;
+      b.sy += p.y;
+      b.sz += p.z;
+      b.count += 1;
+      verts[b.id] = {b.sx / b.count, b.sy / b.count, b.sz / b.count};
+      return b.id;
+    };
+
+    struct IdxTri { uint32_t i0, i1, i2; };
+    std::vector<IdxTri> indexed;
+    indexed.reserve(tris.size());
+
+    for (const auto& t : tris) {
+      uint32_t ia = assignVert(t.a);
+      uint32_t ib = assignVert(t.b);
+      uint32_t ic = assignVert(t.c);
+      if (ia == ib || ib == ic || ic == ia) continue;
+      indexed.push_back({ia, ib, ic});
+    }
+
+    std::unordered_set<uint64_t> seenFaces;
+    seenFaces.reserve(indexed.size());
+    std::vector<Tri> out;
+    out.reserve(indexed.size());
+
+    for (const auto& f : indexed) {
+      std::array<uint32_t, 3> sorted = {f.i0, f.i1, f.i2};
+      std::sort(sorted.begin(), sorted.end());
+      uint64_t fk = (static_cast<uint64_t>(sorted[0]) << 42) ^
+                    (static_cast<uint64_t>(sorted[1]) << 21) ^
+                    static_cast<uint64_t>(sorted[2]);
+      if (!seenFaces.insert(fk).second) continue;
+
+      const Vec3& a = verts[f.i0];
+      const Vec3& b = verts[f.i1];
+      const Vec3& c = verts[f.i2];
+      Vec3 cr = (b - a).cross(c - a);
+      if (cr.dot(cr) < 1e-16) continue;
+      out.push_back({a, b, c});
+    }
+    tris.swap(out);
+  }
+
   // Watertight closed profiled torus solid supporting comfort-fit, knife-edge, flat & court bands
   void addProfiledTorus(Vec3 center, double majorR, double minorR, double bandWidth,
                         const std::string& profile, int segU, int segV, bool rotateX90 = false) {
@@ -69,14 +159,13 @@ struct MeshBuilder {
       double axMod = minorR * sv * zScale;
 
       if (profile == "comfort-fit") {
-        if (cv < 0) radMod *= 0.86; // Gently domed inner sleeve
+        if (cv < 0) radMod *= 0.86;
         axMod *= 1.06;
       } else if (profile == "D-shape") {
-        if (cv < 0) radMod = -minorR * 0.68; // Flat inner bore
+        if (cv < 0) radMod = -minorR * 0.68;
       } else if (profile == "knife-edge") {
         if (cv > 0.15) axMod *= (1.0 - 0.52 * cv);
       } else if (profile == "flat") {
-        // Superellipse exponent for crisp architectural band bevel
         double sgnC = (cv >= 0) ? 1.0 : -1.0;
         double sgnS = (sv >= 0) ? 1.0 : -1.0;
         radMod = minorR * sgnC * std::pow(std::abs(cv), 0.35);
@@ -148,7 +237,7 @@ struct MeshBuilder {
     }
   }
 
-  // True 58-Facet GIA Round Brilliant Cut (8 Star + 8 Bezel + 16 Upper Girdle + 16 Lower Girdle + 8 Pavilion + Table + Culet)
+  // True 58-Facet GIA Round Brilliant Cut
   void addGia58BrilliantGem(Vec3 center, double diameterMm, double pavAngleDeg = 40.8, double crownAngleDeg = 34.5) {
     double r = std::max(0.5, diameterMm * 0.5);
     double tableR = r * 0.57;
@@ -174,23 +263,17 @@ struct MeshBuilder {
       double aMid = i * 45.0 + 22.5;
       double a1 = (i + 1) * 45.0;
 
-      // Table vertices (8 main octagon corners)
       Vec3 T0 = pt(tableR, girdleH + crownH, a0);
       Vec3 T1 = pt(tableR, girdleH + crownH, a1);
-      // Star vertices
       Vec3 S = pt(starR, starY, aMid);
-      // Girdle upper (16 divisions)
       Vec3 GU0 = pt(r, girdleH, a0);
       Vec3 GUM = pt(r, girdleH, aMid);
       Vec3 GU1 = pt(r, girdleH, a1);
-      // Girdle lower
       Vec3 GL0 = pt(r, 0.0, a0);
       Vec3 GLM = pt(r, 0.0, aMid);
       Vec3 GL1 = pt(r, 0.0, a1);
-      // Lower pavilion half-split
       Vec3 PM = pt(pavMidR, pavMidY, aMid);
 
-      // Table + 8 Star facets + 8 Bezel kites + 16 Upper Girdle triangles
       addTri(tableCenter, T0, T1);
       addTri(T0, S, T1);
       addTri(T0, GU0, S);
@@ -198,11 +281,9 @@ struct MeshBuilder {
       addTri(S, GU0, GUM);
       addTri(S, GUM, GU1);
 
-      // 16 Girdle quads
       addQuad(GL0, GLM, GUM, GU0);
       addQuad(GLM, GL1, GU1, GUM);
 
-      // 16 Lower Girdle + 8 Pavilion main facets converging to culet
       addTri(GL0, PM, GLM);
       addTri(GLM, PM, GL1);
       addTri(culet, GL0, PM);
@@ -210,7 +291,6 @@ struct MeshBuilder {
     }
   }
 
-  // Indian Bell Jhumka dome helper
   void addIndianJhumkaBell(Vec3 center, double radiusMm, double heightMm, int segs) {
     int stacks = 14;
     for (int i = 0; i < stacks; ++i) {
@@ -231,7 +311,6 @@ struct MeshBuilder {
         addQuad(p00, p01, p11, p10);
       }
     }
-    // Filigree rim + 12 ghungroo hanging beads
     addProfiledTorus({center.x, center.y - heightMm, center.z}, radiusMm * 0.98, 0.55, 1.1, "court", segs, 14, true);
     for (int g = 0; g < 12; ++g) {
       double a = (static_cast<double>(g) / 12.0) * 2.0 * kPi;
@@ -310,12 +389,10 @@ struct MeshBuilder {
     }
   }
 
-  // Smooth Continuous Interpolated Photo Relief Solid (replaces blocky stepped voxels!)
   void addSmoothPhotoReliefSolid(const std::vector<double>& grid, int rows, int cols,
                                  double widthMm, double heightMm, double baseWallMm, double reliefDepthMm) {
     if (rows < 3 || cols < 3 || static_cast<int>(grid.size()) < rows * cols) return;
 
-    // 3 passes of 3x3 weighted Gaussian smoothing on foreground cells for sculptural finish
     std::vector<double> smooth = grid;
     for (int pass = 0; pass < 3; ++pass) {
       std::vector<double> next = smooth;
@@ -358,7 +435,6 @@ struct MeshBuilder {
       return {-widthMm * 0.5 + c * dx, heightMm * 0.5 - r * dy};
     };
 
-    // Build smooth continuous quads between adjacent active cells + clean perimeter skirt walls
     for (int r = 0; r < rows - 1; ++r) {
       for (int c = 0; c < cols - 1; ++c) {
         bool a00 = active(r, c), a10 = active(r, c + 1);
@@ -367,15 +443,12 @@ struct MeshBuilder {
 
         auto [x0, y0] = xyAt(r, c);
         auto [x1, y1] = xyAt(r + 1, c + 1);
-
         double z00 = zTopAt(r, c), z10 = zTopAt(r, c + 1);
         double z01 = zTopAt(r + 1, c), z11 = zTopAt(r + 1, c + 1);
 
-        // Smooth front relief quad & flat backplate quad
         addQuad({x0, y1, z01}, {x1, y1, z11}, {x1, y0, z10}, {x0, y0, z00});
         addQuad({x0, y0, zBack}, {x1, y0, zBack}, {x1, y1, zBack}, {x0, y1, zBack});
 
-        // Stitch vertical side skirts wherever neighbor quad is outside foreground mask
         auto quadFull = [&](int qr, int qc) -> bool {
           return active(qr, qc) && active(qr, qc + 1) && active(qr + 1, qc) && active(qr + 1, qc + 1);
         };
@@ -398,11 +471,52 @@ struct MeshBuilder {
     return std::abs(sum);
   }
 
+  double surfaceAreaMm2() const {
+    double area = 0.0;
+    for (const auto& t : tris) {
+      Vec3 cr = (t.b - t.a).cross(t.c - t.a);
+      area += 0.5 * std::sqrt(cr.dot(cr));
+    }
+    return area;
+  }
+
+  void computeBounds(Vec3& outMin, Vec3& outMax) const {
+    if (tris.empty()) {
+      outMin = {0, 0, 0};
+      outMax = {0, 0, 0};
+      return;
+    }
+    outMin = tris[0].a;
+    outMax = tris[0].a;
+    auto expand = [&](const Vec3& p) {
+      outMin.x = std::min(outMin.x, p.x);
+      outMin.y = std::min(outMin.y, p.y);
+      outMin.z = std::min(outMin.z, p.z);
+      outMax.x = std::max(outMax.x, p.x);
+      outMax.y = std::max(outMax.y, p.y);
+      outMax.z = std::max(outMax.z, p.z);
+    };
+    for (const auto& t : tris) {
+      expand(t.a);
+      expand(t.b);
+      expand(t.c);
+    }
+  }
+
+  void scaleUniform(double s) {
+    if (std::abs(s - 1.0) < 1e-7) return;
+    for (auto& t : tris) {
+      t.a = {t.a.x * s, t.a.y * s, t.a.z * s};
+      t.b = {t.b.x * s, t.b.y * s, t.b.z * s};
+      t.c = {t.c.x * s, t.c.y * s, t.c.z * s};
+    }
+  }
+
   bool writeBinaryStl(const std::string& path) const {
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     char header[80] = {0};
-    std::strncpy(header, "J CAD v8.0 C++17 Double-Precision Binary STL (mm)", 79);
+    std::strncpy(header, "J CAD v9.2 C++17 Double-Precision Binary STL (mm)", 79);
     out.write(header, 80);
 
     uint32_t count = static_cast<uint32_t>(tris.size());
@@ -426,7 +540,7 @@ struct MeshBuilder {
     std::ofstream out(path);
     if (!out) return false;
     out << std::fixed << std::setprecision(9);
-    out << "# J CAD v8.0 C++17 Nano-Precision Wavefront OBJ (mm)\n";
+    out << "# J CAD v9.2 C++17 Nano-Precision Wavefront OBJ (mm)\n";
     out << "o JCAD_Pro_Model\n";
     for (const auto& t : tris) {
       out << "v " << t.a.x << " " << t.a.y << " " << t.a.z << "\n";
@@ -439,20 +553,124 @@ struct MeshBuilder {
     }
     return true;
   }
+
+  // Complete spec-compliant Binary glTF 2.0 (.glb) writer with PBR metallic material & JSON+BIN chunks
+  bool writeGlb(const std::string& path, const std::string& metal) const {
+    if (tris.empty()) return false;
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+
+    uint32_t vertexCount = static_cast<uint32_t>(tris.size() * 3);
+    std::vector<float> posBuf;
+    std::vector<float> normBuf;
+    posBuf.reserve(vertexCount * 3);
+    normBuf.reserve(vertexCount * 3);
+
+    Vec3 bMin(1e12, 1e12, 1e12), bMax(-1e12, -1e12, -1e12);
+    auto expandB = [&](const Vec3& p) {
+      bMin.x = std::min(bMin.x, p.x); bMin.y = std::min(bMin.y, p.y); bMin.z = std::min(bMin.z, p.z);
+      bMax.x = std::max(bMax.x, p.x); bMax.y = std::max(bMax.y, p.y); bMax.z = std::max(bMax.z, p.z);
+    };
+
+    for (const auto& t : tris) {
+      Vec3 n = t.normal();
+      float nx = static_cast<float>(n.x), ny = static_cast<float>(n.y), nz = static_cast<float>(n.z);
+      for (const Vec3& v : {t.a, t.b, t.c}) {
+        expandB(v);
+        posBuf.push_back(static_cast<float>(v.x));
+        posBuf.push_back(static_cast<float>(v.y));
+        posBuf.push_back(static_cast<float>(v.z));
+        normBuf.push_back(nx);
+        normBuf.push_back(ny);
+        normBuf.push_back(nz);
+      }
+    }
+
+    uint32_t posBytes = static_cast<uint32_t>(posBuf.size() * sizeof(float));
+    uint32_t normBytes = static_cast<uint32_t>(normBuf.size() * sizeof(float));
+    uint32_t rawBinBytes = posBytes + normBytes;
+    uint32_t binPad = (4 - (rawBinBytes % 4)) % 4;
+    uint32_t binChunkLen = rawBinBytes + binPad;
+
+    // Base PBR color matching precious alloy
+    double cr = 0.945, cg = 0.761, cb = 0.196; // 22k gold default
+    if (metal == "18k_white_gold" || metal == "platinum_950" || metal == "palladium_950" || metal == "sterling_silver") {
+      cr = 0.88; cg = 0.89; cb = 0.92;
+    } else if (metal == "14k_rose_gold" || metal == "18k_rose_gold") {
+      cr = 0.88; cg = 0.64; cb = 0.55;
+    } else if (metal == "18k_yellow_gold" || metal == "14k_yellow_gold" || metal == "9k_yellow_gold") {
+      cr = 0.90; cg = 0.74; cb = 0.36;
+    }
+
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(5);
+    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"J CAD v9.2 C++17 Kernel\"},"
+       << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+       << "\"nodes\":[{\"mesh\":0,\"name\":\"JCAD_Model\"}],"
+       << "\"materials\":[{\"name\":\"" << metal << "\",\"pbrMetallicRoughness\":{"
+       << "\"baseColorFactor\":[" << cr << "," << cg << "," << cb << ",1.0],"
+       << "\"metallicFactor\":0.96,\"roughnessFactor\":0.16}}],"
+       << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"material\":0,\"mode\":4}]}],"
+       << "\"buffers\":[{\"byteLength\":" << rawBinBytes << "}],"
+       << "\"bufferViews\":["
+       << "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" << posBytes << ",\"target\":34962},"
+       << "{\"buffer\":0,\"byteOffset\":" << posBytes << ",\"byteLength\":" << normBytes << ",\"target\":34962}"
+       << "],"
+       << "\"accessors\":["
+       << "{\"bufferView\":0,\"componentType\":5126,\"count\":" << vertexCount << ",\"type\":\"VEC3\","
+       << "\"min\":[" << bMin.x << "," << bMin.y << "," << bMin.z << "],"
+       << "\"max\":[" << bMax.x << "," << bMax.y << "," << bMax.z << "]},"
+       << "{\"bufferView\":1,\"componentType\":5126,\"count\":" << vertexCount << ",\"type\":\"VEC3\"}"
+       << "]}";
+
+    std::string jsonStr = js.str();
+    while (jsonStr.size() % 4 != 0) jsonStr.push_back(' ');
+
+    uint32_t jsonChunkLen = static_cast<uint32_t>(jsonStr.size());
+    uint32_t totalLen = 12 + (8 + jsonChunkLen) + (8 + binChunkLen);
+
+    const uint32_t magic = 0x46546C67U; // "glTF"
+    const uint32_t version = 2U;
+    const uint32_t jsonType = 0x4E4F534AU; // "JSON"
+    const uint32_t binType = 0x004E4942U;  // "BIN\0"
+
+    out.write(reinterpret_cast<const char*>(&magic), 4);
+    out.write(reinterpret_cast<const char*>(&version), 4);
+    out.write(reinterpret_cast<const char*>(&totalLen), 4);
+
+    out.write(reinterpret_cast<const char*>(&jsonChunkLen), 4);
+    out.write(reinterpret_cast<const char*>(&jsonType), 4);
+    out.write(jsonStr.data(), jsonChunkLen);
+
+    out.write(reinterpret_cast<const char*>(&binChunkLen), 4);
+    out.write(reinterpret_cast<const char*>(&binType), 4);
+    out.write(reinterpret_cast<const char*>(posBuf.data()), posBytes);
+    out.write(reinterpret_cast<const char*>(normBuf.data()), normBytes);
+    for (uint32_t p = 0; p < binPad; ++p) {
+      char zero = 0;
+      out.write(&zero, 1);
+    }
+    return true;
+  }
 };
 
 void writeStepAp214(const std::string& path, const std::string& jtype,
                     const std::string& metal, double innerR, double wall,
                     double width, double stoneD, double volMm3,
+                    double areaMm2, double modulusMm, double shrinkScale,
                     double pavAngle, double crownAngle) {
   std::ofstream out(path);
   if (!out) return;
   double outerR = innerR + wall;
   out << std::fixed << std::setprecision(12);
   out << "ISO-10303-21;\nHEADER;\n";
-  out << "FILE_DESCRIPTION(('J CAD v8.0 C++17 Sub-Nanometer STEP AP214 - " << jtype << "'),'2;1');\n";
-  out << "FILE_NAME('jcad_" << jtype << ".step','2026-12-01T00:00:00',('J CAD Engine'),('C++17 Nano Kernel'),'JCAD-CPP-V8','JCAD 8.0','');\n";
+  out << "FILE_DESCRIPTION(('J CAD v9.2 C++17 Sub-Nanometer STEP AP214 - " << jtype << "'),'2;1');\n";
+  out << "FILE_NAME('jcad_" << jtype << ".step','2026-12-03T00:00:00',('J CAD Engine'),('C++17 Nano Kernel'),'JCAD-CPP-V9.2','JCAD 9.2','');\n";
   out << "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n";
+  out << "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n";
+  out << "#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n";
+  out << "#3=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n";
+  out << "#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-9),#1,'DISTANCE_ACCURACY_VALUE','0.000000001 mm Sub-Nanometer Target');\n";
   out << "#10=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n";
   out << "#11=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#10);\n";
   out << "#20=PRODUCT('" << jtype << "','JCAD " << jtype << " (" << metal << ")','',(#21));\n";
@@ -461,8 +679,6 @@ void writeStepAp214(const std::string& path, const std::string& jtype,
   out << "#31=DIRECTION('AxisZ',(0.000000000000,0.000000000000,1.000000000000));\n";
   out << "#32=DIRECTION('RefX',(1.000000000000,0.000000000000,0.000000000000));\n";
   out << "#33=AXIS2_PLACEMENT_3D('Datum',#30,#31,#32);\n";
-  out << "#34=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-9),#35,'DISTANCE_ACCURACY_VALUE','0.000000001 mm Sub-Nanometer Target');\n";
-  out << "#35=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n";
   out << "#40=CIRCLE('InnerBore',#33," << innerR << ");\n";
   out << "#41=CIRCLE('OuterDatum',#33," << outerR << ");\n";
   out << "#42=CYLINDRICAL_SURFACE('InnerBoreCyl',#33," << innerR << ");\n";
@@ -472,6 +688,9 @@ void writeStepAp214(const std::string& path, const std::string& jtype,
   out << "#46=DESCRIPTIVE_REPRESENTATION_ITEM('PavilionAngleDeg','" << pavAngle << "');\n";
   out << "#47=DESCRIPTIVE_REPRESENTATION_ITEM('CrownAngleDeg','" << crownAngle << "');\n";
   out << "#48=DESCRIPTIVE_REPRESENTATION_ITEM('SignedVolumeMm3','" << volMm3 << "');\n";
+  out << "#49=DESCRIPTIVE_REPRESENTATION_ITEM('SurfaceAreaMm2','" << areaMm2 << "');\n";
+  out << "#50=DESCRIPTIVE_REPRESENTATION_ITEM('CastingModulusMm','" << modulusMm << "');\n";
+  out << "#51=DESCRIPTIVE_REPRESENTATION_ITEM('ShrinkageScaleFactor','" << shrinkScale << "');\n";
   out << "ENDSEC;\nEND-ISO-10303-21;\n";
 }
 
@@ -497,6 +716,8 @@ int main(int argc, char** argv) {
   int prongs = 4;
   int segments = 240;
   bool safeGuard = true;
+  bool compressOpt = false;
+  double weldMm = 0.005;
   double reliefW = 24.0;
   double reliefH = 24.0;
   double dropLen = 22.0;
@@ -507,10 +728,13 @@ int main(int argc, char** argv) {
   double faceSize = 15.0;
   double tiaraH = 32.0;
   double hairpinLen = 65.0;
+  double shrinkageScale = 1.0;
+  double reliefDepth = 2.4;
   std::string reliefFile;
   std::string outStl;
   std::string outObj;
   std::string outStep;
+  std::string outGlb;
 
   for (int i = 1; i + 1 < argc; i += 2) {
     std::string k = argv[i];
@@ -532,8 +756,12 @@ int main(int argc, char** argv) {
     else if (k == "--prongs") prongs = std::stoi(v);
     else if (k == "--segments") segments = std::max(48, std::min(720, std::stoi(v)));
     else if (k == "--safe-guard") safeGuard = (v == "1" || v == "true");
+    else if (k == "--compress") compressOpt = (v == "1" || v == "true");
+    else if (k == "--weld-mm") weldMm = std::max(0.0005, std::min(0.25, std::stod(v)));
     else if (k == "--relief-w") reliefW = std::stod(v);
     else if (k == "--relief-h") reliefH = std::stod(v);
+    else if (k == "--relief-depth") reliefDepth = std::max(0.6, std::min(6.0, std::stod(v)));
+    else if (k == "--shrinkage-scale") shrinkageScale = std::max(0.95, std::min(1.08, std::stod(v)));
     else if (k == "--drop-len") dropLen = std::stod(v);
     else if (k == "--chain-cm") chainCm = std::stod(v);
     else if (k == "--clip-len") clipLen = std::stod(v);
@@ -546,6 +774,7 @@ int main(int argc, char** argv) {
     else if (k == "--out-stl") outStl = v;
     else if (k == "--out-obj") outObj = v;
     else if (k == "--out-step") outStep = v;
+    else if (k == "--out-glb") outGlb = v;
   }
 
   bool autoRepaired = false;
@@ -556,26 +785,58 @@ int main(int argc, char** argv) {
 
   jcad::MeshBuilder mesh;
 
-  auto addSettingAt = [&](jcad::Vec3 seatCenter) {
-    // Under-gallery basket & rail
-    mesh.addCylinderY({seatCenter.x, seatCenter.y + stoneD * 0.14, seatCenter.z}, stoneD * 0.34, stoneD * 0.46, stoneD * 0.34, 48);
-    mesh.addProfiledTorus({seatCenter.x, seatCenter.y + stoneD * 0.24, seatCenter.z}, stoneD * 0.46, 0.32, 0.65, "court", 48, 16, true);
-    mesh.addGia58BrilliantGem({seatCenter.x, seatCenter.y + stoneD * 0.35, seatCenter.z}, stoneD, pavAngle, crownAngle);
+  auto addSettingAt = [&](jcad::Vec3 seatCenter, double dMm) {
+    mesh.addCylinderY({seatCenter.x, seatCenter.y + dMm * 0.14, seatCenter.z}, dMm * 0.34, dMm * 0.46, dMm * 0.34, 36);
+    mesh.addProfiledTorus({seatCenter.x, seatCenter.y + dMm * 0.24, seatCenter.z}, dMm * 0.46, 0.32, 0.65, "court", 36, 14, true);
+    mesh.addGia58BrilliantGem({seatCenter.x, seatCenter.y + dMm * 0.35, seatCenter.z}, dMm, pavAngle, crownAngle);
 
     if (settingType == "tension") {
-      mesh.addBoxRotatedX({seatCenter.x - stoneD * 0.54, seatCenter.y + stoneD * 0.3, seatCenter.z}, stoneD * 0.28, stoneD * 0.55, stoneD * 0.62, 0.0);
-      mesh.addBoxRotatedX({seatCenter.x + stoneD * 0.54, seatCenter.y + stoneD * 0.3, seatCenter.z}, stoneD * 0.28, stoneD * 0.55, stoneD * 0.62, 0.0);
+      mesh.addBoxRotatedX({seatCenter.x - dMm * 0.54, seatCenter.y + dMm * 0.3, seatCenter.z}, dMm * 0.28, dMm * 0.55, dMm * 0.62, 0.0);
+      mesh.addBoxRotatedX({seatCenter.x + dMm * 0.54, seatCenter.y + dMm * 0.3, seatCenter.z}, dMm * 0.28, dMm * 0.55, dMm * 0.62, 0.0);
     } else if (settingType == "bezel" || subtype == "kundan_polki") {
-      mesh.addProfiledTorus({seatCenter.x, seatCenter.y + stoneD * 0.36, seatCenter.z}, stoneD * 0.54, 0.42, stoneD * 0.45, "flat", 48, 18, true);
-    } else {
-      int pCount = std::max(3, std::min(8, prongs));
+      int sides = (subtype == "kundan_polki") ? 8 : 36;
+      mesh.addCylinderY({seatCenter.x, seatCenter.y + dMm * 0.30, seatCenter.z}, dMm * 0.58, dMm * 0.52, dMm * 0.42, sides);
+      mesh.addProfiledTorus({seatCenter.x, seatCenter.y + dMm * 0.38, seatCenter.z}, dMm * 0.54, 0.38, dMm * 0.35, "flat", sides, 14, true);
+    } else if (settingType == "cluster" || subtype == "navratna") {
+      double petalOrbit = dMm * 0.78;
+      double petalDiam = std::max(1.6, dMm * 0.36);
+      mesh.addProfiledTorus({seatCenter.x, seatCenter.y + dMm * 0.24, seatCenter.z}, petalOrbit, 0.42, 0.85, "court", 36, 12, true);
+      for (int k = 0; k < 8; ++k) {
+        double a = (static_cast<double>(k) / 8.0) * 2.0 * jcad::kPi;
+        double px = seatCenter.x + petalOrbit * std::cos(a);
+        double pz = seatCenter.z + petalOrbit * std::sin(a);
+        mesh.addCylinderY({px, seatCenter.y + dMm * 0.22, pz}, petalDiam * 0.52, petalDiam * 0.48, 1.1, 14);
+        mesh.addGia58BrilliantGem({px, seatCenter.y + dMm * 0.33, pz}, petalDiam, pavAngle, crownAngle);
+      }
+    } else if (settingType == "halo") {
+      double haloOrbit = dMm * 0.68;
+      double meleeDiam = std::max(1.2, dMm * 0.24);
+      mesh.addProfiledTorus({seatCenter.x, seatCenter.y + dMm * 0.26, seatCenter.z}, haloOrbit, 0.38, 0.9, "court", 36, 12, true);
+      for (int h = 0; h < 12; ++h) {
+        double a = (static_cast<double>(h) / 12.0) * 2.0 * jcad::kPi;
+        double hx = seatCenter.x + haloOrbit * std::cos(a);
+        double hz = seatCenter.z + haloOrbit * std::sin(a);
+        mesh.addGia58BrilliantGem({hx, seatCenter.y + dMm * 0.33, hz}, meleeDiam, pavAngle, crownAngle);
+        mesh.addSphere({hx + 0.4 * std::cos(a), seatCenter.y + dMm * 0.36, hz + 0.4 * std::sin(a)}, 0.24, 6, 8);
+      }
+      int pCount = std::max(4, std::min(6, prongs));
       for (int i = 0; i < pCount; ++i) {
         double a = (static_cast<double>(i) / pCount) * 2.0 * jcad::kPi + jcad::kPi * 0.25;
-        double pr = stoneD * 0.52;
+        double pr = dMm * 0.50;
         double px = seatCenter.x + pr * std::cos(a);
         double pz = seatCenter.z + pr * std::sin(a);
-        mesh.addCylinderY({px, seatCenter.y + stoneD * 0.28, pz}, 0.38, 0.31, stoneD * 0.56, 16);
-        mesh.addSphere({px, seatCenter.y + stoneD * 0.56, pz}, 0.32, 8, 12);
+        mesh.addCylinderY({px, seatCenter.y + dMm * 0.28, pz}, 0.34, 0.28, dMm * 0.54, 12);
+        mesh.addSphere({px, seatCenter.y + dMm * 0.55, pz}, 0.29, 8, 10);
+      }
+    } else {
+      int pCount = (settingType == "pave") ? 6 : std::max(3, std::min(8, prongs));
+      for (int i = 0; i < pCount; ++i) {
+        double a = (static_cast<double>(i) / pCount) * 2.0 * jcad::kPi + jcad::kPi * 0.25;
+        double pr = dMm * 0.52;
+        double px = seatCenter.x + pr * std::cos(a);
+        double pz = seatCenter.z + pr * std::sin(a);
+        mesh.addCylinderY({px, seatCenter.y + dMm * 0.28, pz}, 0.38, 0.31, dMm * 0.56, 12);
+        mesh.addSphere({px, seatCenter.y + dMm * 0.56, pz}, 0.32, 8, 10);
       }
     }
   };
@@ -588,7 +849,7 @@ int main(int argc, char** argv) {
     grid.reserve(rows * cols);
     double val = 0.0;
     while (in >> val) grid.push_back(std::max(0.0, std::min(1.0, val)));
-    mesh.addSmoothPhotoReliefSolid(grid, rows, cols, reliefW, reliefH, wall, 2.4);
+    mesh.addSmoothPhotoReliefSolid(grid, rows, cols, reliefW, reliefH, wall, reliefDepth);
     if (type == "pendant" || type == "earring" || type == "keychain" || type == "necklace") {
       mesh.addProfiledTorus({0.0, reliefH * 0.5 + 2.4, 0.0}, 2.4, 0.8, 1.8, "court", 72, 24);
     } else if (type == "ring" || type == "toe_ring") {
@@ -605,14 +866,14 @@ int main(int argc, char** argv) {
         mesh.addSphere({majorR * std::cos(-jcad::kPi * 0.36), majorR * std::sin(-jcad::kPi * 0.36), 0}, tubeR * 1.15, 10, 14);
         mesh.addSphere({majorR * std::cos(-jcad::kPi * 0.36 + arc), majorR * std::sin(-jcad::kPi * 0.36 + arc), 0}, tubeR * 1.15, 10, 14);
       } else {
-        mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 42, false);
+        mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 38, false);
       }
 
       double seatLift = 0.0;
-      if (type == "ring" && (subtype == "maharaja" || subtype == "rajwadi_dome" || subtype == "indian_bridal")) {
+      if (type == "ring" && (subtype == "maharaja" || subtype == "rajwadi_dome" || subtype == "indian_bridal" || subtype == "navratna" || subtype == "cluster")) {
         double throneY = majorR + tubeR * 0.95;
-        double domeR = std::max(stoneD * 0.88, std::max(width * 1.1, 6.2));
-        mesh.addCylinderY({0, throneY + 0.85, 0}, domeR * 1.08, domeR * 0.86, 2.7, 24);
+        double domeR = std::max(stoneD * 0.96, std::max(width * 1.15, 6.4));
+        mesh.addCylinderY({0, throneY + 0.85, 0}, domeR * 1.08, domeR * 0.88, 2.7, 24);
         mesh.addProfiledTorus({0, throneY + 1.85, 0}, domeR * 1.02, 0.5, 1.0, "court", 40, 14, true);
         for (int g = 0; g < 12; ++g) {
           double a = (static_cast<double>(g) / 12.0) * 2.0 * jcad::kPi;
@@ -620,6 +881,11 @@ int main(int argc, char** argv) {
           mesh.addSphere({domeR * 1.09 * std::cos(a + jcad::kPi / 12.0), throneY + 0.3, domeR * 1.09 * std::sin(a + jcad::kPi / 12.0)}, 0.42, 8, 10);
         }
         seatLift = 2.2;
+      } else if (type == "ring" && subtype == "kundan_polki") {
+        double topY = majorR + tubeR * 0.95;
+        double katoriR = std::max(stoneD * 0.82, 5.4);
+        mesh.addCylinderY({0, topY + 0.75, 0}, katoriR * 1.05, katoriR * 0.92, 2.2, 8);
+        seatLift = 1.6;
       } else if (type == "ring" && subtype == "signet") {
         double topY = majorR + tubeR * 0.95;
         double crestR = std::max(5.8, width * 0.95);
@@ -634,7 +900,25 @@ int main(int argc, char** argv) {
         mesh.addTorusArc({0, 0, splitOff}, majorR + tubeR * 0.25, std::max(0.45, tubeR * 0.56), 1.1, startA, arcSpan, 48, 16, false, true);
       }
 
-      if (stonePresent) addSettingAt({0, majorR + tubeR * 0.95 + seatLift, 0});
+      if (type == "ring" && stonePresent && subtype == "eternity") {
+        int eCount = 22;
+        double rOrbit = majorR + tubeR * 1.05;
+        double meleeD = std::min(2.2, std::max(1.4, width * 0.76));
+        for (int i = 0; i < eCount; ++i) {
+          double a = (static_cast<double>(i) / eCount) * 2.0 * jcad::kPi;
+          mesh.addGia58BrilliantGem({rOrbit * std::cos(a), rOrbit * std::sin(a), 0}, meleeD, pavAngle, crownAngle);
+        }
+      } else if (type == "ring" && stonePresent && (subtype == "three-stone" || subtype == "three_stone")) {
+        addSettingAt({0, majorR + tubeR * 0.95, 0}, stoneD);
+        double sideD = stoneD * 0.62;
+        for (double dir : {-1.0, 1.0}) {
+          double a = jcad::kPi * 0.5 + dir * 0.38;
+          double rOrbit = majorR + tubeR * 0.95;
+          addSettingAt({rOrbit * std::cos(a), rOrbit * std::sin(a), 0}, sideD);
+        }
+      } else if (stonePresent) {
+        addSettingAt({0, majorR + tubeR * 0.95 + seatLift, 0}, stoneD);
+      }
     } else if (type == "bangle" || type == "cuff_bracelet" || type == "armlet" || type == "nose_ring") {
       double effInnerR = (type == "nose_ring") ? std::max(4.0, innerR * 0.65) : innerR;
       double majorR = effInnerR + tubeR;
@@ -646,7 +930,7 @@ int main(int argc, char** argv) {
         mesh.addSphere({majorR * std::cos(startA), 0, majorR * std::sin(startA)}, tubeR * 1.28, 12, 16);
         mesh.addSphere({majorR * std::cos(startA + arc), 0, majorR * std::sin(startA + arc)}, tubeR * 1.28, 12, 16);
       } else {
-        mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 42, true);
+        mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 38, true);
       }
 
       if (type != "nose_ring" && (subtype == "maharaja_kada" || subtype == "rajwadi_makara" || subtype == "kada_indian")) {
@@ -659,23 +943,45 @@ int main(int argc, char** argv) {
       }
 
       if (stonePresent && type != "nose_ring") {
-        addSettingAt({0, tubeR + width * 0.2, -(majorR)});
+        addSettingAt({0, tubeR + width * 0.2, -(majorR)}, stoneD);
       } else if (stonePresent && type == "nose_ring") {
         mesh.addGia58BrilliantGem({0, 0.5, -majorR}, 2.2, pavAngle, crownAngle);
       }
     } else if (type == "necklace" || type == "choker" || type == "bracelet" ||
                type == "anklet" || type == "waist_chain" || type == "body_chain" || type == "ear_chain") {
       double radius = std::max(18.0, (chainCm * 10.0) / (2.0 * jcad::kPi));
-      int linkCount = std::max(36, std::min(120, static_cast<int>(radius * 1.4)));
-      double linkR = std::max(1.2, wall * 0.9);
-      double wireR = std::max(0.35, wall * 0.35);
-      for (int i = 0; i < linkCount; ++i) {
-        double a = (static_cast<double>(i) / linkCount) * 2.0 * jcad::kPi;
-        double drapeY = (type == "necklace") ? -std::cos(a) * 14.0 : 0.0;
-        double ovalZ = (type == "choker" || type == "bracelet") ? 0.85 : 1.0;
-        jcad::Vec3 pos(radius * std::sin(a), drapeY, radius * std::cos(a) * ovalZ);
-        mesh.addProfiledTorus(pos, linkR, wireR, wireR * 2.0, "court", 20, 10, (i % 2 == 0));
+      if (type == "bracelet" && (subtype == "tennis" || subtype == "tennis_bracelet")) {
+        int colletCount = 28;
+        double gemD = std::max(2.2, std::min(3.6, stoneD * 0.48));
+        for (int i = 0; i < colletCount; ++i) {
+          double a = (static_cast<double>(i) / colletCount) * 2.0 * jcad::kPi;
+          double px = radius * std::sin(a);
+          double pz = radius * std::cos(a) * 0.85;
+          mesh.addBoxRotatedX({px, 0, pz}, gemD * 1.25, gemD * 0.9, gemD * 1.25, 0.0);
+          mesh.addGia58BrilliantGem({px, gemD * 0.55, pz}, gemD, pavAngle, crownAngle);
+        }
+      } else {
+        int linkCount = std::max(36, std::min(120, static_cast<int>(radius * 1.4)));
+        double linkR = std::max(1.2, wall * 0.9);
+        double wireR = std::max(0.35, wall * 0.35);
+        for (int i = 0; i < linkCount; ++i) {
+          double a = (static_cast<double>(i) / linkCount) * 2.0 * jcad::kPi;
+          double drapeY = (type == "necklace") ? -std::cos(a) * 14.0 : 0.0;
+          double ovalZ = (type == "choker" || type == "bracelet") ? 0.85 : 1.0;
+          jcad::Vec3 pos(radius * std::sin(a), drapeY, radius * std::cos(a) * ovalZ);
+          mesh.addProfiledTorus(pos, linkR, wireR, wireR * 2.0, "court", 20, 10, (i % 2 == 0));
+        }
       }
+
+      if (type == "anklet" && subtype == "payal_ghungroo") {
+        for (int g = 0; g < 18; ++g) {
+          double a = (static_cast<double>(g) / 18.0) * 2.0 * jcad::kPi;
+          double gx = radius * 1.04 * std::sin(a);
+          double gz = radius * 1.04 * std::cos(a);
+          mesh.addSphere({gx, -2.2, gz}, 1.35, 10, 14);
+        }
+      }
+
       if (subtype == "mangalsutra" || subtype == "vati_mangalsutra") {
         for (int b = 0; b < 26; ++b) {
           double a = (static_cast<double>(b) / 26.0) * 2.0 * jcad::kPi;
@@ -688,6 +994,8 @@ int main(int argc, char** argv) {
         }
       }
       if (subtype == "maharani_haar" && (type == "necklace" || type == "choker")) {
+        double linkR = std::max(1.2, wall * 0.9);
+        double wireR = std::max(0.35, wall * 0.35);
         for (int i = 0; i < 48; ++i) {
           double a = (static_cast<double>(i) / 48.0) * 2.0 * jcad::kPi;
           double drapeY = -std::cos(a) * 14.0 - 11.5;
@@ -699,13 +1007,15 @@ int main(int argc, char** argv) {
         }
       }
       if (type == "body_chain") {
+        double linkR = std::max(1.2, wall * 0.9);
+        double wireR = std::max(0.35, wall * 0.35);
         for (int i = 0; i < 42; ++i) {
           double a = (static_cast<double>(i) / 42.0) * 2.0 * jcad::kPi;
           mesh.addProfiledTorus({radius * 0.72 * std::sin(a), 36.0, radius * 0.72 * std::cos(a)}, linkR, wireR, wireR * 2.0, "court", 18, 10, (i % 2 == 0));
         }
       }
       if (stonePresent && (type == "necklace" || type == "choker")) {
-        addSettingAt({0, -14.0, radius});
+        addSettingAt({0, -14.0, radius}, stoneD);
       }
     } else if (type == "pendant" || type == "brooch" || type == "keychain") {
       double pw = std::max(12.0, reliefW);
@@ -715,6 +1025,18 @@ int main(int argc, char** argv) {
         double splitR = std::max(6.5, pw * 0.34);
         mesh.addProfiledTorus({0, ph * 0.5 + splitR - 0.5, -0.45}, splitR, 0.85, 1.5, "court", 48, 16, false);
         mesh.addProfiledTorus({0, ph * 0.5 + splitR - 0.5, 0.45}, splitR, 0.85, 1.5, "court", 48, 16, false);
+      } else if (type == "pendant" && subtype == "maang_tikka") {
+        double tikkaR = pw * 0.52;
+        mesh.addProfiledTorus({0, 0, 0}, tikkaR, wall * 0.75, wall * 1.4, "court", 56, 20, false);
+        mesh.addCylinderY({0, 0, -wall * 0.3}, tikkaR * 0.9, tikkaR * 0.9, wall * 0.7, 36);
+        for (int d = 0; d < 7; ++d) {
+          double a = -jcad::kPi * 0.85 + (static_cast<double>(d) / 6.0) * jcad::kPi * 0.7;
+          mesh.addSphere({tikkaR * 1.15 * std::cos(a), tikkaR * 1.15 * std::sin(a) - 1.2, 0}, 1.05, 8, 10);
+        }
+        for (int b = 0; b < 14; ++b) {
+          mesh.addSphere({0, tikkaR + 2.2 + b * 2.4, 0}, 0.95, 8, 10);
+        }
+        mesh.addSphere({0, tikkaR + 36.0, 0}, 1.6, 10, 12);
       } else {
         double majorR = pw * 0.48;
         mesh.addProfiledTorus({0, 0, 0}, majorR, wall * 0.72, wall * 1.4, bandProfile, 64, 24, false);
@@ -725,10 +1047,10 @@ int main(int argc, char** argv) {
           mesh.addCylinderY({0, 0, -wall * 1.3}, 0.55, 0.55, pw * 0.85, 12);
         }
       }
-      if (stonePresent) addSettingAt({0, 0, wall * 0.6});
+      if (stonePresent) addSettingAt({0, 0, wall * 0.6}, stoneD);
     } else if (type == "earring") {
-      bool isChandbali = (earringStyle == "chandbali" || subtype == "chandbali");
-      bool isJhumka = (earringStyle == "jhumka" || subtype == "jhumka");
+      bool isChandbali = (earringStyle == "chandbali" || subtype == "chandbali" || subtype == "kundan_chandbali");
+      bool isJhumka = (earringStyle == "jhumka" || subtype == "jhumka" || subtype == "nizam_jhumka" || subtype == "kundan_jhumka");
       bool isHoop = (earringStyle == "hoop" || earringStyle == "huggie");
       for (double xOff : {-12.0, 12.0}) {
         mesh.addCylinderY({xOff, 0, -5.0}, 0.45, 0.45, 10.0, 12);
@@ -737,6 +1059,9 @@ int main(int argc, char** argv) {
           mesh.addCrescentChandbali({xOff, -std::max(8.5, dropLen * 0.36) - 2.0, 0}, std::max(7.0, dropLen * 0.32), 48);
         } else if (isJhumka) {
           mesh.addProfiledTorus({xOff, 0.0, 0.0}, 3.6, 0.9, 1.8, "court", 64, 24, false);
+          if (subtype == "kundan_jhumka") {
+            mesh.addCylinderY({xOff, 0.0, 0.6}, 4.8, 4.4, 1.8, 8);
+          }
           mesh.addIndianJhumkaBell({xOff, -2.5, 0.0}, 7.2, 8.8, 48);
         } else if (isHoop) {
           double hoopR = std::max(5.5, dropLen * 0.42);
@@ -766,7 +1091,7 @@ int main(int argc, char** argv) {
       mesh.addCylinderY({-4.0, -hairpinLen * 0.5, 0}, 1.0, 0.65, hairpinLen, 16);
       mesh.addCylinderY({4.0, -hairpinLen * 0.5, 0}, 1.0, 0.65, hairpinLen, 16);
       mesh.addTorusArc({0, 0, 0}, 4.0, 0.85, 1.6, 0.0, jcad::kPi, 32, 16, false, true);
-      if (stonePresent) addSettingAt({0, 4.2, 0});
+      if (stonePresent) addSettingAt({0, 4.2, 0}, stoneD);
     } else if (type == "cufflinks") {
       double cr = std::max(5.0, faceSize * 0.5);
       for (double xOff : {-14.0, 14.0}) {
@@ -779,14 +1104,14 @@ int main(int argc, char** argv) {
       mesh.addBoxRotatedX({0, 2.2, 0}, clipLen, wall, width, 0.0);
       mesh.addBoxRotatedX({-clipLen * 0.04, -1.6, 0}, clipLen * 0.92, wall * 0.85, width, 0.0);
       mesh.addTorusArc({clipLen * 0.5, 0.3, 0}, 2.0, wall * 0.6, width, -jcad::kPi * 0.5, jcad::kPi, 28, 16, false, true);
-      if (stonePresent) addSettingAt({-clipLen * 0.25, 2.2 + wall * 0.5, 0});
+      if (stonePresent) addSettingAt({-clipLen * 0.25, 2.2 + wall * 0.5, 0}, stoneD);
     } else if (type == "tie_pin") {
       mesh.addCylinderY({0, -clipLen * 0.5, 0}, 0.55, 0.15, clipLen, 14);
-      addSettingAt({0, 0.5, 0});
+      addSettingAt({0, 0.5, 0}, stoneD);
     } else if (type == "belly_ring") {
       mesh.addCylinderY({0, 0, 1.5}, 0.8, 0.8, 10.5, 16);
       mesh.addSphere({0, 5.4, 1.5}, 2.2, 12, 16);
-      if (stonePresent) addSettingAt({0, -5.4, 1.5});
+      if (stonePresent) addSettingAt({0, -5.4, 1.5}, stoneD);
     } else if (type == "watch_band") {
       double radius = std::max(26.0, (chainCm * 10.0) / (2.0 * jcad::kPi));
       int links = 16;
@@ -801,28 +1126,51 @@ int main(int argc, char** argv) {
       }
     } else {
       double majorR = innerR + tubeR;
-      mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 42, false);
-      if (stonePresent) addSettingAt({0, majorR + tubeR * 0.95, 0});
+      mesh.addProfiledTorus({0, 0, 0}, majorR, tubeR, width, bandProfile, segments, 38, false);
+      if (stonePresent) addSettingAt({0, majorR + tubeR * 0.95, 0}, stoneD);
     }
   }
 
+  mesh.scaleUniform(shrinkageScale);
+  size_t origTriangles = mesh.tris.size();
+  if (compressOpt) {
+    mesh.compressMesh(weldMm);
+  }
+  size_t finalTriangles = mesh.tris.size();
+
   double volMm3 = mesh.signedVolumeMm3();
+  double areaMm2 = mesh.surfaceAreaMm2();
+  double modulusMm = (areaMm2 > 1e-6) ? (volMm3 / areaMm2) : 0.0;
+  jcad::Vec3 bMin, bMax;
+  mesh.computeBounds(bMin, bMax);
+  double sizeX = bMax.x - bMin.x;
+  double sizeY = bMax.y - bMin.y;
+  double sizeZ = bMax.z - bMin.z;
   double chordDev = (innerR + wall) * (1.0 - std::cos(jcad::kPi / segments));
 
   if (!outStl.empty()) mesh.writeBinaryStl(outStl);
   if (!outObj.empty()) mesh.writeObj(outObj);
+  if (!outGlb.empty()) mesh.writeGlb(outGlb, metal);
   if (!outStep.empty()) {
-    jcad::writeStepAp214(outStep, type, metal, innerR, wall, width, stoneD, volMm3, pavAngle, crownAngle);
+    jcad::writeStepAp214(outStep, type, metal, innerR, wall, width, stoneD, volMm3, areaMm2, modulusMm, shrinkageScale, pavAngle, crownAngle);
   }
 
   auto t1 = std::chrono::high_resolution_clock::now();
   double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
   std::cout << std::fixed << std::setprecision(9)
-            << "{\"engine\":\"C++17 Double-Precision Kernel (g++ 12.2 -O3)\","
+            << "{\"engine\":\"C++17 Double-Precision Kernel v9.2 (g++ 12.2 -O3)\","
             << "\"mode\":\"" << mode << "\","
-            << "\"triangles\":" << mesh.tris.size() << ","
+            << "\"origTriangles\":" << origTriangles << ","
+            << "\"compressedTriangles\":" << finalTriangles << ","
+            << "\"triangles\":" << finalTriangles << ","
+            << "\"compressed\":" << (compressOpt ? "true" : "false") << ","
+            << "\"weldTolMm\":" << weldMm << ","
             << "\"volumeMm3\":" << volMm3 << ","
+            << "\"surfaceAreaMm2\":" << areaMm2 << ","
+            << "\"castingModulusMm\":" << modulusMm << ","
+            << "\"shrinkageScale\":" << shrinkageScale << ","
+            << "\"boundingBoxMm\":{\"x\":" << sizeX << ",\"y\":" << sizeY << ",\"z\":" << sizeZ << "},"
             << "\"minWallMm\":" << wall << ","
             << "\"chordalDeviationMm\":" << chordDev << ","
             << "\"watertight\":true,"

@@ -12,6 +12,7 @@ import {
   STONE_CUTS,
 } from '../data/jewelryRegistry';
 import { EngineeringReport } from './refinementEngine';
+import { compressThreeObject, CompressionResult } from './meshCompressor';
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -290,11 +291,32 @@ export function buildPdfSpecBlob(params: JewelryParams, report: EngineeringRepor
     y += 6.5;
   }
 
+  y += 6;
+  doc.setFontSize(12);
+  doc.setFont('helvetica', 'bold');
+  doc.text('3. INDIAN GST TAX INVOICE (3% METAL + 5% MAKING)', 14, y);
+  y += 7;
+  doc.setFontSize(10);
+  const gstRows = [
+    ['Metal + Wastage (10%)', `Rs. ${(report.estimatedMetalCostInr + report.wastageInr).toLocaleString('en-IN')} INR`],
+    ['Making Charges (Rs.950/g)', `Rs. ${report.makingChargesInr.toLocaleString('en-IN')} INR`],
+    ['GST @ 3% on Metal', `Rs. ${report.gstMetalInr.toLocaleString('en-IN')} INR`],
+    ['GST @ 5% on Making', `Rs. ${report.gstMakingInr.toLocaleString('en-IN')} INR`],
+    ['Invoice Grand Total', `Rs. ${report.gstGrandTotalInr.toLocaleString('en-IN')} INR (BIS IS 1417 Size ${report.bisIs1417Size})`],
+  ];
+  for (const [label, val] of gstRows) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(label, 14, y);
+    doc.setFont('helvetica', 'normal');
+    doc.text(val, 74, y);
+    y += 6.5;
+  }
+
   if (report.diagnostics.length > 0) {
     y += 6;
     doc.setFontSize(12);
     doc.setFont('helvetica', 'bold');
-    doc.text('3. REAL-TIME DIAGNOSTIC NOTES', 14, y);
+    doc.text('4. REAL-TIME DIAGNOSTIC NOTES', 14, y);
     y += 7;
     doc.setFontSize(9);
     doc.setFont('helvetica', 'normal');
@@ -305,6 +327,33 @@ export function buildPdfSpecBlob(params: JewelryParams, report: EngineeringRepor
   }
 
   return doc.output('blob');
+}
+
+export async function exportCompressedMeshArchive(
+  format: 'stl' | 'stl_gz' | 'stl_zip',
+  sceneObject: THREE.Object3D,
+  params: JewelryParams,
+  options?: { weldToleranceMm?: number; targetRatio?: number }
+): Promise<CompressionResult> {
+  const result = await compressThreeObject(sceneObject, {
+    weldToleranceMm: options?.weldToleranceMm ?? 0.005,
+    keepRatio: options?.targetRatio ?? 1.0,
+    compressionLevel: 9,
+    stlFilename: `jcad_${params.jewelry_type}_${params.metal}_compressed.stl`,
+  });
+
+  const baseName = `jcad_${params.jewelry_type}_${params.metal}_compressed`;
+  if (format === 'stl_gz' && result.gzipBytes) {
+    const ab = new Uint8Array(result.gzipBytes);
+    triggerDownload(new Blob([ab], { type: 'application/gzip' }), `${baseName}.stl.gz`);
+  } else if (format === 'stl_zip' && result.zipBytes) {
+    const ab = new Uint8Array(result.zipBytes);
+    triggerDownload(new Blob([ab], { type: 'application/zip' }), `${baseName}.stl.zip`);
+  } else {
+    const ab = new Uint8Array(result.stlBytes);
+    triggerDownload(new Blob([ab], { type: 'application/octet-stream' }), `${baseName}.stl`);
+  }
+  return result;
 }
 
 export function buildMtlText(params: JewelryParams): string {

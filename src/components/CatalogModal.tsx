@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Crown, Search, X } from 'lucide-react';
 import {
+  GEM_SPECIES_LABELS,
   HERITAGE_ARCHETYPES,
   HeritageArchetype,
   JEWELRY_TYPES,
@@ -88,7 +89,7 @@ export function CatalogModal({
           <div>
             <h2 className="text-xl font-semibold text-white">Universal Heritage & 25-Category Catalog</h2>
             <p className="text-xs text-zinc-400 mt-0.5 font-mono-nums">
-              {JEWELRY_TYPES.length} categories · {HERITAGE_ARCHETYPES.length} flagship archetypes · 9 metals · 12 cuts · 7 gem species · {TOTAL_COMBINATIONS.toLocaleString('en-IN')}+ combinations
+              {JEWELRY_TYPES.length} categories · {HERITAGE_ARCHETYPES.length} flagship archetypes · {Object.keys(METALS).length} metals · 12 cuts · {Object.keys(GEM_SPECIES_LABELS).length} gem species · {TOTAL_COMBINATIONS.toLocaleString('en-IN')}+ combinations
             </p>
           </div>
           <button
@@ -185,7 +186,7 @@ export function CatalogModal({
               })
             : filteredCategories.map((item) => {
                 const isActive = item.id === activeType;
-                const variantCount = item.subtypes.length * 9 * 6 * 12 * 7 * 7 * 30;
+                const variantCount = item.subtypes.length * Object.keys(METALS).length * 6 * 12 * Object.keys(GEM_SPECIES_LABELS).length * 7 * 30;
                 return (
                   <button
                     key={item.id}

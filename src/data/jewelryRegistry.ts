@@ -27,14 +27,16 @@ export type JewelryTypeId =
 
 export type MetalCode =
   | '22k_indian_916'
+  | '24k_pure_gold'
   | '18k_yellow_gold'
   | '18k_white_gold'
+  | '18k_rose_gold'
   | '14k_yellow_gold'
   | '14k_rose_gold'
+  | '9k_yellow_gold'
   | 'platinum_950'
-  | 'sterling_silver'
   | 'palladium_950'
-  | '24k_pure_gold';
+  | 'sterling_silver';
 
 export type StoneCut =
   | 'round_brilliant'
@@ -81,21 +83,31 @@ export type AccuracyLevel = 'draft' | 'standard' | 'ultra' | 'nano';
 export type SizeStandard = 'IN' | 'US';
 export type GemSpecies =
   | 'diamond_heera'
+  | 'moissanite'
   | 'ruby_manikya'
   | 'emerald_panna'
   | 'sapphire_neelam'
   | 'yellow_sapphire_pukhraj'
   | 'polki_uncut'
-  | 'pearl_moti';
+  | 'pearl_moti'
+  | 'amethyst'
+  | 'topaz'
+  | 'garnet'
+  | 'peridot';
 
 export const GEM_SPECIES_LABELS: Record<GemSpecies, string> = {
   diamond_heera: 'Diamond (Heera · IOR 2.42)',
+  moissanite: 'Moissanite SiC (IOR 2.65)',
   ruby_manikya: 'Ruby (Manikya · IOR 1.77)',
   emerald_panna: 'Emerald (Panna · IOR 1.58)',
   sapphire_neelam: 'Blue Sapphire (Neelam · IOR 1.77)',
   yellow_sapphire_pukhraj: 'Yellow Sapphire (Pukhraj · IOR 1.77)',
   polki_uncut: 'Polki Uncut Diamond (IOR 2.41)',
   pearl_moti: 'South Sea Pearl (Moti · IOR 1.53)',
+  amethyst: 'Amethyst (Jamunia · IOR 1.54)',
+  topaz: 'Imperial / Blue Topaz (IOR 1.62)',
+  garnet: 'Almandine Garnet (Tamda · IOR 1.74)',
+  peridot: 'Peridot (Zabarjad · IOR 1.67)',
 };
 
 export interface MetalSpec {
@@ -219,6 +231,30 @@ export const METALS: Record<MetalCode, MetalSpec> = {
     hexColor: '#F2C744',
     roughness: 0.12,
     metalness: 1.0,
+  },
+  '18k_rose_gold': {
+    code: '18k_rose_gold',
+    label: '18K Rose Gold (750)',
+    shortLabel: '18K RG',
+    densityGcm3: 15.35,
+    waxToMetalFactor: 16.05,
+    shrinkagePct: 2.5,
+    pricePerGramInr: 5980,
+    hexColor: '#E59F87',
+    roughness: 0.14,
+    metalness: 0.98,
+  },
+  '9k_yellow_gold': {
+    code: '9k_yellow_gold',
+    label: '9K Yellow Gold (BIS 375)',
+    shortLabel: '9K YG',
+    densityGcm3: 11.45,
+    waxToMetalFactor: 12.1,
+    shrinkagePct: 2.45,
+    pricePerGramInr: 2980,
+    hexColor: '#D6B773',
+    roughness: 0.17,
+    metalness: 0.95,
   },
 };
 
@@ -529,7 +565,7 @@ export const JEWELRY_TYPES: JewelryTypeSpec[] = [
     id: 'earring',
     name: 'Earring',
     category: 'Ear',
-    subtypes: ['stud', 'jhumka', 'nizam_jhumka', 'chandbali', 'kundan_chandbali', 'kashmiri_dejhoor', 'hoop', 'drop', 'dangle', 'chandelier', 'huggie'],
+    subtypes: ['stud', 'jhumka', 'kundan_jhumka', 'nizam_jhumka', 'chandbali', 'kundan_chandbali', 'kashmiri_dejhoor', 'hoop', 'drop', 'dangle', 'chandelier', 'huggie'],
     priorityExports: ['stl', 'glb', 'rhino'],
     exportNotes: 'Lobe post gauge + drop center-of-mass balance + WebAR GLB',
     voiceHints: ['jhumka style', 'make the hoop bigger', 'change to screw back'],
@@ -562,7 +598,7 @@ export const JEWELRY_TYPES: JewelryTypeSpec[] = [
     id: 'bracelet',
     name: 'Bracelet',
     category: 'Wrist',
-    subtypes: ['tennis', 'chain', 'cuff', 'link', 'charm', 'id', 'beaded'],
+    subtypes: ['tennis', 'tennis_bracelet', 'chain', 'cuff', 'link', 'charm', 'id', 'beaded'],
     priorityExports: ['stl', 'rhino', 'pdf'],
     exportNotes: 'Link count & articulated box clasp clearance',
     voiceHints: ['tennis bracelet', 'longer wrist length', 'box clasp'],
@@ -594,7 +630,7 @@ export const JEWELRY_TYPES: JewelryTypeSpec[] = [
     id: 'anklet',
     name: 'Anklet',
     category: 'Ankle',
-    subtypes: ['chain', 'beaded', 'charm', 'toe_ring_attached'],
+    subtypes: ['payal_ghungroo', 'chain', 'beaded', 'charm', 'toe_ring_attached'],
     priorityExports: ['stl', 'rhino', 'pdf'],
     exportNotes: 'Snag-free link aperture < 1.0 mm',
     voiceHints: ['tighter chain links', '24 cm anklet', 'add charms'],
@@ -955,6 +991,54 @@ export const HERITAGE_ARCHETYPES: HeritageArchetype[] = [
     summary: 'Crescent moon filigree body with hand-strung pearl fringe & Neelam/Panna accent',
     patch: { jewelry_type: 'earring', subtype: 'kundan_chandbali', earring_style: 'chandbali', metal: '22k_indian_916', gem_species: 'emerald_panna', drop_length_mm: 34, stone_carat: 1.2, stone_present: true, backing_type: 'screw_back' },
   },
+  {
+    id: 'eternity_diamond_band',
+    name: 'Full-Circle Diamond Eternity Band',
+    region: 'Mumbai / Surat',
+    jewelry_type: 'ring',
+    summary: '360-degree continuous shared-prong Heera eternity band in 18K White Gold or Platinum 950',
+    patch: { jewelry_type: 'ring', subtype: 'eternity', metal: '18k_white_gold', gem_species: 'diamond_heera', stone_cut: 'round_brilliant', stone_count: 24, band_width_mm: 2.6, wall_thickness_mm: 1.8, band_profile: 'comfort-fit', indian_ring_size: '14' },
+  },
+  {
+    id: 'three_stone_trilogy_ring',
+    name: 'Imperial Three-Stone Trilogy Solitaire',
+    region: 'Heritage Engagement',
+    jewelry_type: 'ring',
+    summary: 'Tapered flanking diamond trilogy on comfort-fit 18K Rose Gold gallery with dual side baskets',
+    patch: { jewelry_type: 'ring', subtype: 'three-stone', metal: '18k_rose_gold', gem_species: 'moissanite', stone_cut: 'cushion', stone_carat: 2.1, band_width_mm: 2.8, wall_thickness_mm: 1.8, setting_type: 'prong', prong_count: 4, indian_ring_size: '15' },
+  },
+  {
+    id: 'royal_tennis_bracelet',
+    name: '36-Stone Diamond Tennis Bracelet',
+    region: 'Zaveri Bazaar',
+    jewelry_type: 'bracelet',
+    summary: 'Articulated 4-prong basket link bracelet with continuous Moissanite/Heera setting & box lock',
+    patch: { jewelry_type: 'bracelet', subtype: 'tennis_bracelet', metal: 'platinum_950', gem_species: 'diamond_heera', stone_cut: 'round_brilliant', stone_count: 36, chain_length_cm: 18, chain_style: 'box', clasp_type: 'box', wall_thickness_mm: 1.6, stone_present: true },
+  },
+  {
+    id: 'kundan_jhumka_lotus',
+    name: 'Jaipur Kundan Lotus Jhumka',
+    region: 'Jaipur Heritage',
+    jewelry_type: 'earring',
+    summary: 'Octagonal kundan lotus stud crown suspending a fluted 22K bell with Basra pearl tassels',
+    patch: { jewelry_type: 'earring', subtype: 'kundan_jhumka', earring_style: 'jhumka', metal: '22k_indian_916', gem_species: 'polki_uncut', drop_length_mm: 36, stone_carat: 1.4, stone_present: true, backing_type: 'screw_back' },
+  },
+  {
+    id: 'bridal_maang_tikka',
+    name: 'Rajputana Kundan Maang Tikka',
+    region: 'Udaipur / Jodhpur',
+    jewelry_type: 'pendant',
+    summary: 'Forehead medallion with kundan bezel, pearl tassels & articulated hair-parting chain',
+    patch: { jewelry_type: 'pendant', subtype: 'maang_tikka', metal: '22k_indian_916', gem_species: 'polki_uncut', pendant_height_mm: 26, pendant_width_mm: 20, stone_carat: 1.8, stone_present: true },
+  },
+  {
+    id: 'ghungroo_payal_anklet',
+    name: 'Silver Bridal Ghungroo Payal',
+    region: 'Agra / Kolhapur',
+    jewelry_type: 'anklet',
+    summary: 'Sterling Silver 925 Figaro-weave bridal anklet adorned with chime ghungroo bell clusters',
+    patch: { jewelry_type: 'anklet', subtype: 'payal_ghungroo', metal: 'sterling_silver', gem_species: 'garnet', chain_length_cm: 24, chain_style: 'figaro', wall_thickness_mm: 1.2, clasp_gap_mm: 0.85, stone_present: true, stone_count: 8 },
+  },
 ];
 
 export const JEWELRY_TYPE_MAP: Record<JewelryTypeId, JewelryTypeSpec> = Object.fromEntries(
@@ -962,5 +1046,5 @@ export const JEWELRY_TYPE_MAP: Record<JewelryTypeId, JewelryTypeSpec> = Object.f
 ) as Record<JewelryTypeId, JewelryTypeSpec>;
 
 export const TOTAL_COMBINATIONS =
-  25 * 12 * 9 * 6 * 12 * 7 * 7 * 5 * 4 * 30 * 3 * 4; // 12,247,200,000+ unique parametric designs
+  25 * 12 * 11 * 6 * 12 * 12 * 7 * 5 * 4 * 30 * 3 * 4; // 25,401,600,000+ unique parametric designs
 

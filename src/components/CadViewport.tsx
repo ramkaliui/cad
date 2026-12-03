@@ -9,7 +9,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
-import { Eye, EyeOff, RefreshCw, RotateCw, Ruler, Scissors, X } from 'lucide-react';
+import { Crosshair, Eye, EyeOff, RefreshCw, RotateCw, Ruler, Scissors, X } from 'lucide-react';
 import {
   JewelryParams,
   METALS,
@@ -33,6 +33,7 @@ interface CadViewportProps {
   metalWeightGrams: number;
   stoneDiameterMm: number;
   castabilityPassed: boolean;
+  shrinkageScaledFactor?: number;
   customPreview?: { group: THREE.Group; label: string } | null;
   onExitCustomPreview?: () => void;
   onKernelAudit?: (audit: MeshAuditReport, buildMs: number) => void;
@@ -109,6 +110,7 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
       metalWeightGrams,
       stoneDiameterMm,
       castabilityPassed,
+      shrinkageScaledFactor = 1,
       customPreview,
       onExitCustomPreview,
       onKernelAudit,
@@ -121,6 +123,9 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
   ) {
     const mountRef = useRef<HTMLDivElement | null>(null);
     const jewelryGroupRef = useRef<THREE.Group | null>(null);
+    const measureGroupRef = useRef<THREE.Group | null>(null);
+    const measurePointsRef = useRef<THREE.Vector3[]>([]);
+    const measureModeRef = useRef<boolean>(false);
     const sceneRef = useRef<THREE.Scene | null>(null);
     const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
     const controlsRef = useRef<OrbitControls | null>(null);
@@ -145,7 +150,32 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
     const [cutawayEnabled, setCutawayEnabled] = useState<boolean>(false);
     const [cutawayOffsetMm, setCutawayOffsetMm] = useState<number>(0);
     const [caliperHudOpen, setCaliperHudOpen] = useState<boolean>(false);
+    const [measureMode, setMeasureMode] = useState<boolean>(false);
+    const [measureCount, setMeasureCount] = useState<number>(0);
+    const [measureResult, setMeasureResult] = useState<{
+      distanceMm: number;
+      dx: number;
+      dy: number;
+      dz: number;
+    } | null>(null);
+    const [waxPreview, setWaxPreview] = useState<boolean>(false);
     const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0));
+
+    measureModeRef.current = measureMode;
+
+    const clearMeasurement = () => {
+      measurePointsRef.current = [];
+      setMeasureCount(0);
+      setMeasureResult(null);
+      if (measureGroupRef.current) {
+        while (measureGroupRef.current.children.length > 0) {
+          const child = measureGroupRef.current.children[0];
+          measureGroupRef.current.remove(child);
+          disposeObjectTree(child);
+        }
+      }
+      requestRenderRef.current();
+    };
 
     useImperativeHandle(ref, () => ({
       getExportGroup: () => jewelryGroupRef.current,
@@ -266,6 +296,11 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
       scene.add(shadowPlane);
       shadowPlaneRef.current = shadowPlane;
 
+      const measureGroup = new THREE.Group();
+      measureGroup.name = 'laser_caliper_overlay';
+      scene.add(measureGroup);
+      measureGroupRef.current = measureGroup;
+
       let frameId = 0;
       let renderBusy = false;
       let renderDirty = false;
@@ -373,15 +408,85 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
       const resizeObserver = new ResizeObserver(handleResize);
       resizeObserver.observe(container);
 
+      const raycaster = new THREE.Raycaster();
+      const pointerDownPos = { x: 0, y: 0 };
+      const handlePointerDown = (ev: PointerEvent) => {
+        pointerDownPos.x = ev.clientX;
+        pointerDownPos.y = ev.clientY;
+      };
+      const handlePointerUp = (ev: PointerEvent) => {
+        if (!measureModeRef.current || ev.button !== 0) return;
+        if (Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y) > 4) return;
+        const grp = jewelryGroupRef.current;
+        const mGrp = measureGroupRef.current;
+        if (!grp || !mGrp) return;
+
+        const rect = renderer.domElement.getBoundingClientRect();
+        const ndc = new THREE.Vector2(
+          ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+          -((ev.clientY - rect.top) / rect.height) * 2 + 1
+        );
+        raycaster.setFromCamera(ndc, camera);
+        const hits = raycaster.intersectObject(grp, true);
+        if (hits.length === 0) return;
+
+        const hitPt = hits[0].point.clone();
+        if (measurePointsRef.current.length >= 2) {
+          measurePointsRef.current = [];
+          while (mGrp.children.length > 0) {
+            const c = mGrp.children[0];
+            mGrp.remove(c);
+            disposeObjectTree(c);
+          }
+          setMeasureResult(null);
+        }
+
+        measurePointsRef.current.push(hitPt);
+        setMeasureCount(measurePointsRef.current.length);
+
+        const pinGeo = new THREE.SphereGeometry(0.28, 12, 12);
+        const pinMat = new THREE.MeshBasicMaterial({
+          color: measurePointsRef.current.length === 1 ? 0xd4af37 : 0x38bdf8,
+          depthTest: false,
+        });
+        const pin = new THREE.Mesh(pinGeo, pinMat);
+        pin.position.copy(hitPt);
+        pin.renderOrder = 999;
+        mGrp.add(pin);
+
+        if (measurePointsRef.current.length === 2) {
+          const [p1, p2] = measurePointsRef.current;
+          const lineGeo = new THREE.BufferGeometry().setFromPoints([p1, p2]);
+          const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, depthTest: false });
+          const line = new THREE.Line(lineGeo, lineMat);
+          line.renderOrder = 998;
+          mGrp.add(line);
+          setMeasureResult({
+            distanceMm: Number(p1.distanceTo(p2).toFixed(4)),
+            dx: Number(Math.abs(p2.x - p1.x).toFixed(3)),
+            dy: Number(Math.abs(p2.y - p1.y).toFixed(3)),
+            dz: Number(Math.abs(p2.z - p1.z).toFixed(3)),
+          });
+        }
+        requestRender();
+      };
+      renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.addEventListener('pointerup', handlePointerUp);
+
       return () => {
         cancelAnimationFrame(frameId);
         clearTimeout(frameId);
         resizeObserver.disconnect();
         controls.dispose();
+        renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+        renderer.domElement.removeEventListener('pointerup', handlePointerUp);
         renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
         renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
         if (jewelryGroupRef.current) {
           disposeObjectTree(jewelryGroupRef.current);
+        }
+        if (measureGroupRef.current) {
+          disposeObjectTree(measureGroupRef.current);
         }
         envTex.dispose();
         renderer.dispose();
@@ -474,8 +579,12 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
         }
       });
 
+      nextGroup.scale.setScalar(waxPreview && shrinkageScaledFactor > 1 ? shrinkageScaledFactor : 1);
       scene.add(nextGroup);
       jewelryGroupRef.current = nextGroup;
+      if (measurePointsRef.current.length > 0) {
+        clearMeasurement();
+      }
 
       const radius = Math.max(10, size.length() * 0.65);
       boundingRadiusRef.current = radius;
@@ -499,6 +608,13 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
 
       requestRenderRef.current();
     }, [params, renderMode, isCriticalThin, customPreview]);
+
+    // Sync Cast Wax Shrinkage Preview scale live without full mesh rebuild
+    useEffect(() => {
+      if (!jewelryGroupRef.current) return;
+      jewelryGroupRef.current.scale.setScalar(waxPreview && shrinkageScaledFactor > 1 ? shrinkageScaledFactor : 1);
+      requestRenderRef.current();
+    }, [waxPreview, shrinkageScaledFactor]);
 
     // Update interactive cross-section clipping plane on jewelry meshes
     useEffect(() => {
@@ -565,7 +681,7 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
         )}
 
         {/* Top-left minimal dimensional readout */}
-        <div className="pointer-events-none absolute top-4 left-4 z-10 flex flex-col gap-1">
+        <div className="pointer-events-none absolute top-4 left-4 z-10 flex flex-col gap-1.5">
           <div className="flex items-center gap-2 text-xs text-zinc-400 font-mono-nums">
             <span className="text-zinc-200 font-medium">{metalWeightGrams.toFixed(2)} g</span>
             <span aria-hidden="true">·</span>
@@ -574,10 +690,41 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
             <span className={castabilityPassed ? 'text-emerald-400' : 'text-amber-400'}>
               {castabilityPassed ? 'Castable' : 'Constraint alert'}
             </span>
+            {waxPreview && shrinkageScaledFactor > 1 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-sky-400">Wax Scale {shrinkageScaledFactor.toFixed(4)}×</span>
+              </>
+            )}
           </div>
           <div className="text-[11px] text-zinc-500 font-mono-nums">
-            Drag to orbit · Scroll to zoom · Right-drag to pan
+            {measureMode
+              ? 'Laser Caliper active · Click two surface points on 3D mesh'
+              : 'Drag to orbit · Scroll to zoom · Right-drag to pan'}
           </div>
+          {(measureMode || measureResult) && (
+            <div className="pointer-events-auto inline-flex items-center gap-2.5 self-start px-3 py-1.5 rounded-md bg-[#11141A]/95 border border-sky-400/40 text-[11px] font-mono-nums text-zinc-100 shadow-lg">
+              <Crosshair className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              {measureResult ? (
+                <span>
+                  Span <strong className="text-sky-300">{measureResult.distanceMm.toFixed(4)} mm</strong> · ΔX {measureResult.dx} · ΔY {measureResult.dy} · ΔZ {measureResult.dz}
+                </span>
+              ) : (
+                <span className="text-zinc-300">
+                  {measureCount === 1 ? 'Point A locked — click Point B' : 'Pick Point A on mesh'}
+                </span>
+              )}
+              {(measureCount > 0 || measureResult) && (
+                <button
+                  type="button"
+                  onClick={clearMeasurement}
+                  className="text-zinc-400 hover:text-white underline ml-1"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Top-right 1e-9 mm Caliper HUD when toggled or in Nano precision */}
@@ -737,6 +884,41 @@ export const CadViewport = forwardRef<CadViewportHandle, CadViewportProps>(
                 <Ruler className="w-3.5 h-3.5" />
                 <span>1e-9 HUD</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !measureMode;
+                  setMeasureMode(next);
+                  if (!next && measurePointsRef.current.length === 1) {
+                    clearMeasurement();
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  measureMode
+                    ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                    : 'bg-[#0B0D10] border-white/10 text-zinc-300 hover:text-white'
+                }`}
+                title="Point-to-point 3D laser distance caliper on jewelry surface"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>Measure</span>
+              </button>
+
+              {shrinkageScaledFactor > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setWaxPreview((v) => !v)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                    waxPreview
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                      : 'bg-[#0B0D10] border-white/10 text-zinc-300 hover:text-white'
+                  }`}
+                  title="Preview enlarged wax tree print compensation before metal casting shrinkage"
+                >
+                  Wax Scale
+                </button>
+              )}
 
               <button
                 type="button"
