@@ -296,13 +296,17 @@ export async function fetchC11SelfTest(): Promise<C11SelfTestResult> {
   return (await res.json()) as C11SelfTestResult;
 }
 
-export async function fetchC11Metrology(params: JewelryParams): Promise<C11MetrologyResult> {
+export async function fetchC11Metrology(
+  params: JewelryParams,
+  signal?: AbortSignal,
+): Promise<C11MetrologyResult> {
   const stoneDims = computeStoneDimensions(params.stone_carat, params.stone_cut);
   const innerR = resolveKernelInnerRadius(params);
   const segments = resolveKernelSegments(params.accuracy_level);
 
   const res = await fetch('/api/cad/metrology-c', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       type: params.jewelry_type,

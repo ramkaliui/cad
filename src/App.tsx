@@ -105,19 +105,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      fetchC11Metrology(committedParams)
-        .then((res) => {
-          if (!cancelled) setC11Audit(res);
-        })
-        .catch(() => {
+      fetchC11Metrology(committedParams, controller.signal)
+        .then(setC11Audit)
+        .catch((error: unknown) => {
+          if (error instanceof DOMException && error.name === 'AbortError') return;
           // Non-blocking fallback
         });
-    }, 120);
+    }, 200);
     return () => {
-      cancelled = true;
       clearTimeout(timer);
+      controller.abort();
     };
   }, [committedParams]);
 
