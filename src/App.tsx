@@ -277,7 +277,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0D10] text-zinc-100">
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="h-14 px-6 border-b border-white/10 flex items-center justify-between gap-6 shrink-0 bg-[#0B0D10]">
+      <header className="h-14 px-4 md:px-6 border-b border-white/10 flex items-center justify-between gap-4 md:gap-6 shrink-0 bg-[#0B0D10]">
         <a
           href="/"
           className="font-display text-2xl font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
@@ -285,7 +285,10 @@ export default function App() {
           J CAD Studio
         </a>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-zinc-400">
+        <nav
+          aria-label="Primary"
+          className="flex min-w-0 flex-1 items-center gap-4 xl:gap-6 overflow-x-auto text-sm font-medium text-zinc-400"
+        >
           <button
             type="button"
             onClick={() => setCatalogOpen(true)}
@@ -328,7 +331,7 @@ export default function App() {
 
         <div className="flex items-center gap-2.5 shrink-0">
           <div
-            className="hidden sm:flex items-center px-2.5 py-1.5 bg-[#14171D] border border-white/10 rounded-md text-[11px] font-medium text-[#E5C158] font-mono-nums whitespace-nowrap"
+            className="hidden xl:flex items-center px-2.5 py-1.5 bg-[#14171D] border border-white/10 rounded-md text-[11px] font-medium text-[#E5C158] font-mono-nums whitespace-nowrap"
             title="Indian Standard Sizing (IS 4940 / Aana / BIS 916 / Tola / Ratti / ₹ INR)"
           >
             IS 4940 · Aana · Tola · INR ₹
